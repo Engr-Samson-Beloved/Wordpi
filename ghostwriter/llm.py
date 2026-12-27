@@ -1,7 +1,10 @@
+import json
 import os
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from . import config
 
@@ -242,7 +245,92 @@ def _ask_groq(prompt: str, system_prompt: str, temperature: float) -> str:
     raise last_err
 
 
-def ask(prompt: str, system_prompt: str = None, temperature: float = 0.4) -> str:
+def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_output_tokens=None):
+    api_key = os.getenv(config.FREEMODEL_API_KEY, "").strip()
+    if not api_key:
+        raise RuntimeError("No FREEMODEL_API_KEY set")
+
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+    body_data = {"model": config.FREEMODEL_MODEL, "messages": messages, "temperature": temperature}
+    if max_output_tokens is not None:
+        body_data["max_tokens"] = max_output_tokens
+    if config.FREEMODEL_MODEL.lower().startswith(("gemini-3", "google/gemini-3")):
+        body_data["reasoning_effort"] = config.FREEMODEL_REASONING_EFFORT
+    body = json.dumps(body_data).encode("utf-8")
+    request = urllib.request.Request(
+        f"{config.FREEMODEL_BASE_URL}/chat/completions",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=150) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:1000]
+        raise RuntimeError(f"FreeModel API returned HTTP {e.code}: {detail}") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"FreeModel connection failed: {e.reason}") from e
+
+    return payload
+
+
+def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_output_tokens=None):
+    from . import usage
+
+    input_chars = len(prompt) + len(system_prompt or "")
+    if input_chars > config.FREEMODEL_INPUT_CHAR_LIMIT:
+        raise RuntimeError(
+            "FreeModel request was not sent because its input exceeds the local size limit. "
+            "Disable approved examples or select a shorter passage."
+        )
+    max_output_tokens = min(max_output_tokens or config.FREEMODEL_OUTPUT_LIMIT,
+                            config.FREEMODEL_OUTPUT_LIMIT)
+    start = time.monotonic()
+    output = ""
+    reported = None
+    finish_reason = None
+    status = "error"
+    try:
+        payload = _request_freemodel(prompt, system_prompt, temperature, max_output_tokens)
+        reported = payload.get("usage")
+        try:
+            choice = payload["choices"][0]
+            content = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError) as e:
+            raise RuntimeError("FreeModel returned an unexpected chat-completion response") from e
+        finish_reason = choice.get("finish_reason")
+        output = content if isinstance(content, str) else ""
+        if str(finish_reason or "").lower() in ("length", "max_tokens"):
+            raise RuntimeError(
+                "FreeModel reached its output limit. The incomplete draft was discarded. "
+                "The request now uses low Gemini reasoning effort."
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("FreeModel returned an empty response")
+        output = content.strip()
+        status = "ok"
+        return output
+    finally:
+        usage.record(
+            model=config.FREEMODEL_MODEL, purpose=purpose, elapsed=time.monotonic() - start,
+            input_chars=input_chars, output_chars=len(output),
+            provider_usage=reported, status=status, finish_reason=finish_reason,
+            output_limit=max_output_tokens, system_chars=len(system_prompt or ""), prompt_chars=len(prompt),
+        )
+
+
+def ask(prompt: str, system_prompt: str = None, temperature: float = 0.4, *,
+        purpose="other", max_output_tokens=None) -> str:
+    if config.LLM_PROVIDER == "freemodel":
+        return _ask_freemodel(prompt, system_prompt, temperature, purpose=purpose,
+                              max_output_tokens=max_output_tokens)
     if config.LLM_PROVIDER == "gemini":
         try:
             return _ask_gemini(prompt, system_prompt, temperature)

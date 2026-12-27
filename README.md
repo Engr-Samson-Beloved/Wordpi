@@ -95,14 +95,44 @@ Errors return JSON with a `detail` field: `400` for missing/empty input or unsup
 | `GROQ_API_KEY` | — | Groq API key (fallback provider) |
 | `GHOSTWRITER_PROVIDER` | `gemini` | Primary LLM provider |
 | `GEMINI_MODEL` | `gemini-3.6-flash` | Gemini model name |
-| `GHOSTWRITER_CHUNK_SIZE` | `8` | Sentences per rewrite request |
+| `FREEMODEL_API_KEY` | — | FreeModel API key for its OpenAI-compatible endpoint |
+| `FREEMODEL_BASE_URL` | `https://freemodel.in/v1` | FreeModel API base URL |
+| `FREEMODEL_MODEL` | `gemini-3.8-flash` | Model ID available to the FreeModel key |
+| `FREEMODEL_OUTPUT_LIMIT` | `4096` | Maximum requested output tokens per call, including reasoning if counted by the provider |
+| `FREEMODEL_INPUT_CHAR_LIMIT` | `16000` | Reject larger requests locally before sending them |
+| `FREEMODEL_REASONING_EFFORT` | `minimal` | Gemini 3 reasoning level sent through FreeModel's chat-completions endpoint |
+| `GHOSTWRITER_CHUNK_SIZE` | `16` | Maximum sentences per rewrite request |
+| `GHOSTWRITER_CHUNK_WORDS` | `500` | Target maximum words per request, except for a single longer sentence |
 | `GHOSTWRITER_MAX_WORKERS` | `4` | Chunks rewritten in parallel (one LLM call per worker) |
 | `GHOSTWRITER_KEEP_RATIO` | `0.4` | Fraction of sentences kept verbatim |
 | `GHOSTWRITER_TEMPERATURE` | `0.8` | Sampling temperature |
 
+To use Gemini through FreeModel, set `GHOSTWRITER_PROVIDER=freemodel` and provide
+`FREEMODEL_API_KEY`. The model ID must be available to your key in FreeModel's
+`/v1/models` catalogue.
+
+## Passage feedback
+
+In the review workspace, highlight text in the rewrite and select **Flag selection**. Add a note or preferred wording, then save the feedback or request a new version of the selection. The rest of the section stays in place.
+
+The local backend stores feedback in data/review_memory.sqlite3. A requested repair compares the draft with the source section and records a diagnosis. When you approve a changed passage, relevant reviewed corrections can guide later rewrites using the same voice guide. Saved notes can also help identify mistakes to avoid.
+
+This uses stored examples in model prompts. It does not change the model's weights. The database contains document text and feedback, so keep it with your private project data. The file is excluded from Git.
+
 ## Performance / timeouts
 
-Chunks are rewritten in parallel (`GHOSTWRITER_MAX_WORKERS`, default 4), so wall-clock time is roughly `chunks / workers × per-call latency` rather than `chunks × per-call latency`. A single synchronous request still must finish inside your proxy's timeout (e.g. Cloudflare's ~100s): for long documents set `GHOSTWRITER_CHUNK_SIZE` (e.g. `40`) and `GHOSTWRITER_MAX_WORKERS` (e.g. `4`) so the request completes well under that limit.
+The bundled voice guide is compacted before model calls. Rewrite batches include only nearby context and use a bounded output allowance. Missing responses and unchanged sentences receive limited retries. A failed job is not automatically restarted in full. Parallel workers reduce elapsed time without reducing tokens.
+
+The workspace footer displays locally recorded, provider-reported FreeModel usage for the current UTC day. Click it to refresh. For a breakdown, run
+
+```sh
+python -m ghostwriter.usage
+python -m ghostwriter.usage --day 2026-12-24
+```
+
+Records in `data/token_usage.jsonl` contain request metadata and token counts, without document text or API keys. Calls without provider usage are listed as unreported. Earlier calls cannot be reconstructed from this log. FreeModel's dashboard remains the billing reference.
+
+Use **API settings** in the local workspace to save Gemini and FreeModel keys and choose the active provider. Key values are kept in the owner-readable `data/local_settings.json` file and are never sent back to the browser after saving. Approved examples and saved feedback are opt-in for each rewrite.
 
 ## Project layout
 

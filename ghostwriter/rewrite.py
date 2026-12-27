@@ -1,6 +1,7 @@
 import io
+import json
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 
 from docx import Document
@@ -131,6 +132,40 @@ def _parse_numbered(text):
     return result
 
 
+class RewriteResultError(RuntimeError):
+    """The provider returned a response that cannot safely be used as a rewrite."""
+
+
+def _parse_rewrite_response(text, expected):
+    """Accept a JSON mapping or numbered lines, keeping only requested IDs."""
+    expected = set(expected)
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            value, _ = decoder.raw_decode(text[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            parsed = {
+                int(key): item.strip()
+                for key, item in value.items()
+                if str(key).isdigit() and int(key) in expected
+                and isinstance(item, str) and item.strip()
+            }
+            if parsed:
+                return parsed
+    cleaned = re.sub(r"^\s*```[^\n]*\n|\n\s*```\s*$", "", text.strip())
+    cleaned = re.sub(r"(?m)^\s*\*\*(\d+[.)])\*\*\s*", r"\1 ", cleaned)
+    cleaned = re.sub(r"(?m)^(\s*\d+):\s+", r"\1. ", cleaned)
+    parsed = {n: s for n, s in _parse_numbered(cleaned).items() if n in expected and s}
+    if parsed:
+        return parsed
+    if (len(expected) == 1 and cleaned and not _parse_numbered(cleaned)
+            and not cleaned.startswith(("{", "[", "```"))):
+        return {next(iter(expected)): cleaned}
+    return {}
+
+
 MAX_GROWTH = 1.3
 
 
@@ -225,20 +260,32 @@ def strip_added_tail(rewritten, original):
     return candidate
 
 
-def _rewrite_chunk(chunk, system_prompt):
-    lines = []
-    for n, s, prev_s, next_s in chunk:
-        if prev_s and next_s:
-            ctx = '\n   (Between: "%s" ... "%s")' % (prev_s, next_s)
-        elif prev_s:
-            ctx = '\n   (Previous sentence: "%s")' % prev_s
-        elif next_s:
-            ctx = '\n   (Next sentence: "%s")' % next_s
-        else:
-            ctx = ""
-        lines.append("%d. %s%s" % (n, s, ctx))
-    numbered = "\n".join(lines)
-    prompt = f"""Rewrite each numbered sentence below in the author's voice as described in the system prompt.
+def _rewrite_chunk(chunk, system_prompt, retry=False):
+    def make_prompt(items, rephrase):
+        lines = []
+        for number, sentence, previous, following in items:
+            if previous and following:
+                context = '\n   (Between: "%s" ... "%s")' % (previous, following)
+            elif previous:
+                context = '\n   (Previous sentence: "%s")' % previous
+            elif following:
+                context = '\n   (Next sentence: "%s")' % following
+            else:
+                context = ""
+            lines.append("%d. %s%s" % (number, sentence, context))
+        numbered = "\n".join(lines)
+        if rephrase:
+            return f"""Each numbered sentence below was rewritten but the result is still too close to the original — it looks copied. Rewrite it again with clearly different wording and sentence order, keeping the same meaning and any citation.
+
+{numbered}
+
+Rules:
+- Change at least half the words; reorder the clauses; do not keep the original's phrasing
+- Keep all facts and any citation exactly; keep any {{CIT_n}} placeholder exactly as written
+- If the original sentence begins with a list marker or label (e.g. "1", "2.", "•", or "Exponential Capacity Growth:"), keep that marker and label exactly at the start of your rewritten sentence
+- Do not add new ideas or append evaluative clauses
+- Return only the numbered rewritten sentences, nothing else"""
+        return f"""Rewrite each numbered sentence below in the author's voice as described in the system prompt.
 
 {numbered}
 
@@ -253,11 +300,28 @@ Rules:
 - Keep any {{CIT_n}} placeholder exactly as written, wherever it appears in the sentence
 - If the original sentence begins with a list marker or label (e.g. "1", "2.", "•", or "Exponential Capacity Growth:"), keep that marker and label exactly at the start of your rewritten sentence
 - Match the original's length roughly, not exactly — the goal is different wording, not different size
-- Use the "(Between: ...)" context only to fit the sentence naturally; never copy words from it into your rewritten sentence
-- Self-check before answering: compare each sentence you wrote against the author's example passages in the system prompt. If it sounds too clean, smooth, modern, or AI-like, rewrite it again internally. Also confirm it is NOT a near-copy of the original sentence
+- Use the context only to fit the sentence naturally; never copy words from it into your rewritten sentence
+- Self-check before answering: compare each sentence you wrote against the author's example passages in the system prompt. If it sounds too clean, smooth, modern, or AI-like, rewrite it again internally. Also confirm it is NOT a near-copy of the original
 - Return only the numbered rewritten sentences, nothing else"""
-    result = llm.ask(prompt, system_prompt=system_prompt, temperature=config.REWRITE_TEMPERATURE)
-    return _parse_numbered(result)
+
+    expected = {n for n, _, _, _ in chunk}
+    parsed = {}
+    for attempt in range(1 if retry else 2):
+        missing = expected - parsed.keys()
+        items = [item for item in chunk if item[0] in missing]
+        prompt = make_prompt(items, retry)
+        budget = config.output_budget(sum(len(s.split()) for _, s, _, _ in items))
+        result = llm.ask(
+            prompt, system_prompt=system_prompt, temperature=config.REWRITE_TEMPERATURE,
+            purpose="rewrite_retry" if retry or attempt else "rewrite",
+            max_output_tokens=budget,
+        )
+        parsed.update(_parse_rewrite_response(result, missing))
+        if expected <= parsed.keys():
+            return parsed
+    raise RewriteResultError(
+        "The model returned an incomplete rewrite. No new version was saved. Please retry."
+    )
 
 
 def _collapse_line_breaks(text):
@@ -267,14 +331,52 @@ def _collapse_line_breaks(text):
     return "\n\n".join(paragraphs)
 
 
-def rewrite_document(document, system_prompt):
+def _chunk_sentences(items):
+    chunks, current = [], []
+    for item in items:
+        if current and len(current) >= CHUNK_SIZE:
+            chunks.append(current)
+            current = []
+        current.append(item)
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _rewrite_chunks(chunks, system_prompt):
+    """Keep only a worker-sized window in flight and stop submitting on failure."""
+    if not chunks:
+        return {}
+    workers = max(1, min(config.REWRITE_MAX_WORKERS, len(chunks)))
+    results = {}
+    remaining = iter(chunks)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        pending = {executor.submit(_rewrite_chunk, next(remaining), system_prompt)
+                   for _ in range(workers)}
+        try:
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    results.update(future.result())
+                for _ in range(len(done)):
+                    chunk = next(remaining, None)
+                    if chunk is not None:
+                        pending.add(executor.submit(_rewrite_chunk, chunk, system_prompt))
+        except Exception:
+            for future in pending:
+                future.cancel()
+            raise
+    return results
+
+
+def rewrite_document(document, system_prompt, *, force_rewrite=False):
     document = _collapse_line_breaks(sanitize_footers(document))
     paras = [p for p in document.split("\n\n") if p.strip()]
     deduped = []
     seen_paras = []
     for para in paras:
         stripped = para.strip()
-        if is_heading(stripped) or not _para_is_dup(stripped, seen_paras):
+        if force_rewrite or is_heading(stripped) or not _para_is_dup(stripped, seen_paras):
             deduped.append(stripped)
             if not is_heading(stripped):
                 seen_paras.append(stripped)
@@ -290,12 +392,12 @@ def rewrite_document(document, system_prompt):
         if not stripped:
             plan.append([])
             continue
-        if is_heading(stripped):
+        if is_heading(stripped) and not force_rewrite:
             plan.append([stripped])
             continue
         sentences = split_sentences(stripped)
         if len(sentences) < 2:
-            if len(stripped) < 20:
+            if len(stripped) < 20 and not force_rewrite:
                 plan.append(sentences)
                 continue
             counter += 1
@@ -316,35 +418,23 @@ def rewrite_document(document, system_prompt):
                 to_rewrite.append((counter, s, prev_s, next_s))
         plan.append(para_plan)
 
-    rewrites = {}
     original_map = {n: s for n, s, _, _ in to_rewrite}
-    chunks = [to_rewrite[start:start + CHUNK_SIZE] for start in range(0, len(to_rewrite), CHUNK_SIZE)]
-    with ThreadPoolExecutor(max_workers=min(config.REWRITE_MAX_WORKERS, len(chunks)) or 1) as executor:
-        for parsed in executor.map(lambda c: _rewrite_chunk(c, system_prompt), chunks):
-            rewrites.update(parsed)
+    chunks = _chunk_sentences(to_rewrite)
+    rewrites = _rewrite_chunks(chunks, system_prompt)
 
-    for attempt in range(2):
-        too_similar = [
-            n for n, orig in original_map.items()
-            if rewrites.get(n) and _overlap(rewrites[n], orig) >= 0.7
-        ]
+    too_similar = [
+        (n, orig, None, None) for n, orig in original_map.items()
+        if n in rewrites and _overlap(rewrites[n], orig) >= 0.7
+    ]
+    for retry_attempt in range(2):
         if not too_similar:
             break
-        lines = "\n".join(
-            "%d. %s" % (n, original_map[n]) for n in too_similar
-        )
-        prompt = f"""Each numbered sentence below was rewritten but the result is still too close to the original — it looks copied. Rewrite it again with clearly different wording and sentence order, keeping the same meaning and any citation.
-
-{lines}
-
-Rules:
-- Change at least half the words; reorder the clauses; do not keep the original's phrasing
-- Keep all facts and any citation exactly; keep any {{CIT_n}} placeholder exactly as written
-- If the original sentence begins with a list marker or label (e.g. "1", "2.", "•", or "Exponential Capacity Growth:"), keep that marker and label exactly at the start of your rewritten sentence
-- Do not add new ideas or append evaluative clauses
-- Return only the numbered rewritten sentences, nothing else"""
-        result = llm.ask(prompt, system_prompt=system_prompt, temperature=config.REWRITE_TEMPERATURE)
-        rewrites.update(_parse_numbered(result))
+        for retry_chunk in _chunk_sentences(too_similar):
+            rewrites.update(_rewrite_chunk(retry_chunk, system_prompt, retry=True))
+        too_similar = [
+            (n, original_map[n], None, None) for n, _, _, _ in too_similar
+            if n in rewrites and _overlap(rewrites[n], original_map[n]) >= 0.7
+        ]
 
     rebuilt = []
     for para_plan in plan:
@@ -352,14 +442,25 @@ Rules:
         for item in para_plan:
             if isinstance(item, str) and item.startswith("REWRITE:"):
                 n = int(item.split(":", 1)[1])
-                rewritten = rewrites.get(n, original_map.get(n, ""))
+                if n not in rewrites:
+                    raise RewriteResultError(
+                        "The model omitted a sentence. No new version was saved. Please retry."
+                    )
+                rewritten = rewrites[n]
                 rewritten = _restore_leading_marker(rewritten, original_map.get(n, ""))
                 parts.append(strip_added_tail(rewritten, original_map.get(n, "")))
             else:
                 parts.append(item)
         rebuilt.append(" ".join(p for p in parts if p))
 
-    return cap_document(document, "\n\n".join(rebuilt))
+    result = "\n\n".join(rebuilt)
+    if not force_rewrite:
+        result = cap_document(document, result)
+    if (to_rewrite or force_rewrite) and " ".join(result.split()) == " ".join(document.split()):
+        raise RewriteResultError(
+            "The model returned the original text unchanged. No new version was saved. Please retry."
+        )
+    return result
 
 
 def _has_picture(elem):

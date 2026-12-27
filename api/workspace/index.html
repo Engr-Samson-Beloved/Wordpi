@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f8f5">
+  <title>GhostWriter · Review workspace</title>
+  <link rel="stylesheet" href="/workspace/workspace.css?v=20261227-settings5">
+  <script defer src="/workspace/vendor/jszip.min.js"></script>
+  <script defer src="/workspace/vendor/docx-preview.min.js"></script>
+  <script defer src="/workspace/workspace.js?v=20261227-settings8"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="i-mark" viewBox="0 0 32 32"><path d="M8 5.5h11l6 6V26H8z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><path d="M19 5.5v6h6M12 16h8M12 20h6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-review" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="3"/><path d="M9.5 4v16M13 9h4M13 13h4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7a2 2 0 0 1 2-2h5l2 2h6a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-guide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.8 2.8 0 1 1 4.5 2.3c-1.3.9-1.8 1.5-1.8 3M12 17.6h.01"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h8l4.5 4.8v11.2a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 6 3.5zM14 3.5v5h4.5M8 12.5h7M8 16h6"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.8 5.8L20 11l-6.2 2.2L12 19l-1.8-5.8L4 11l6.2-2.2zM19 16l.7 2.1L22 19l-2.3.9L19 22l-.8-2.1L16 19l2.2-.9z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v12m-4-4 4 4 4-4M4 17v2a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 19v-2"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-7l-4 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 9h10M7 13h7"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8V3m0 5h-5M4 16v5m0-5h5M5.2 9a7.5 7.5 0 0 1 12.7-2.5L20 8M4 16l2.1 1.5A7.5 7.5 0 0 0 18.8 15"/></symbol>
+    <symbol id="i-device" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-select" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3m8 0h3a1 1 0 0 1 1 1v3m0 8v3a1 1 0 0 1-1 1h-3m-8 0H5a1 1 0 0 1-1-1v-3M8 10h8M8 14h6"/></symbol>
+  </svg>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark"><svg><use href="#i-mark"/></svg></span>
+        <span><strong>GhostWriter</strong><small>Document studio</small></span>
+      </div>
+      <nav class="main-nav" aria-label="Workspace navigation">
+        <button class="nav-link active" aria-current="page"><svg><use href="#i-review"/></svg>Review workspace</button>
+        <button class="nav-link" id="documents-button"><svg><use href="#i-folder"/></svg>Documents</button>
+        <button class="nav-link" id="guide-button"><svg><use href="#i-guide"/></svg>Workflow guide</button>
+        <button type="button" class="nav-link" id="settings-button"><svg><use href="#i-guide"/></svg>API settings</button>
+      </nav>
+      <div class="outline-wrap">
+        <div class="sidebar-label">Document outline</div>
+        <div class="outline-document"><span class="file-tile"><svg><use href="#i-file"/></svg></span><span class="outline-name" id="outline-name">Loading document</span></div>
+        <div class="outline-progress"><span>Review progress</span><strong id="outline-count">0 / 0</strong></div>
+        <div class="progress-track" aria-hidden="true"><span id="progress-fill"></span></div>
+        <div id="outline-list" class="outline-list" aria-label="Document sections"></div>
+      </div>
+      <div class="sidebar-footer"><span class="device-icon"><svg><use href="#i-device"/></svg></span><span><strong>Local workspace</strong><small id="storage-label">Browser storage</small></span></div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="breadcrumbs"><span>Workspace</span><svg><use href="#i-chevron"/></svg><strong>Review</strong></div>
+        <div class="top-actions">
+          <button class="button secondary" id="copy-document-button"><svg><use href="#i-copy"/></svg>Copy document</button>
+          <button class="button primary" id="upload-button"><svg><use href="#i-upload"/></svg>Upload document</button>
+        </div>
+        <input id="file-input" type="file" accept=".docx,.pdf,.txt" hidden>
+      </header>
+      <div class="content">
+        <section class="document-heading">
+          <div class="eyebrow"><span class="eyebrow-line"></span>Document review</div>
+          <h1 id="document-title">Loading document</h1>
+          <p class="intro">Review each section, add feedback, and approve your final text.</p>
+          <div class="metadata" id="metadata"></div>
+        </section>
+
+        <section class="review-area" aria-labelledby="section-title">
+          <div class="section-heading">
+            <div><div class="section-kicker" id="section-kicker">Section</div><h2 id="section-title">Section preview</h2></div>
+            <div class="section-actions">
+              <button class="button secondary" id="preview-button"><svg><use href="#i-review"/></svg>Document preview</button>
+              <span class="status-pill" id="section-status"><span class="status-dot"></span>Ready</span>
+            </div>
+          </div>
+
+          <div class="comparison">
+            <article class="pane source-pane">
+              <div class="pane-header"><span class="pane-icon"><svg><use href="#i-file"/></svg></span><span><h3>Original text</h3><small>Source passage</small></span><span class="word-count" id="source-count"></span><button class="icon-button copy-button" id="copy-source-button" title="Copy original section" aria-label="Copy original section"><svg><use href="#i-copy"/></svg></button></div>
+              <div class="source-tools">
+                <button class="button secondary compact" id="select-passage-button"><svg><use href="#i-select"/></svg>Select passage</button>
+                <small>Choose a sentence or paragraph</small>
+              </div>
+              <div class="source-text" id="source-text"></div>
+            </article>
+            <article class="pane output-pane">
+              <div class="pane-header"><span class="pane-icon accent"><svg><use href="#i-spark"/></svg></span><span><h3>AI rewrite</h3><small>Editable result</small></span><span class="word-count" id="output-count"></span><button class="icon-button copy-button" id="copy-output-button" title="Copy current rewrite" aria-label="Copy current rewrite" disabled><svg><use href="#i-copy"/></svg></button></div>
+              <div class="rewrite-error" id="rewrite-error" role="alert" hidden></div>
+              <label class="examples-option"><input type="checkbox" id="use-examples"> Include approved examples and saved feedback <small>Optional · sends extra context</small></label>
+              <small class="send-note">Rewrite passage sends the selection, the voice guide and up to 200 nearby characters on each side. Rewrite section sends the whole section.</small>
+              <div class="passage-focus" id="passage-focus" hidden>
+                <div class="focus-heading"><div><div class="section-kicker">Selected passage</div><strong id="focus-label"></strong></div><button class="icon-button copy-button" id="copy-passage-button" title="Copy selected passage" aria-label="Copy selected passage"><svg><use href="#i-copy"/></svg></button></div>
+                <p id="focus-text"></p>
+                <div class="focus-actions">
+                  <button class="button secondary compact" id="clear-passage-button">Clear</button>
+                  <button class="button primary compact" id="rewrite-passage-button"><svg><use href="#i-spark"/></svg>Rewrite passage</button>
+                </div>
+              </div>
+              <div class="empty-output" id="empty-output">
+                <div class="empty-art" aria-hidden="true"><svg viewBox="0 0 88 88"><rect x="19" y="13" width="43" height="57" rx="7" fill="#fff" stroke="#9cbdb3" stroke-width="1.6"/><path d="M28 29h24M28 37h20M28 45h14M28 53h17" stroke="#afc9c0" stroke-width="2.2" stroke-linecap="round"/><path d="m65 36 3.2 9.2L78 49l-9.8 3.7L65 62l-3.3-9.3L52 49l9.7-3.8z" fill="#237567" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg></div>
+                <strong>Ready to rewrite</strong>
+                <p>Generate a draft for this section, then review and edit it here.</p>
+                <div class="empty-actions">
+                  <button class="button secondary" id="skip-button" title="Keep the original text and approve this section"><svg><use href="#i-chevron"/></svg>Skip &amp; continue</button>
+                  <button class="button primary" id="rewrite-button"><svg><use href="#i-spark"/></svg>Rewrite section</button>
+                </div>
+              </div>
+              <div class="output-editor" id="output-editor" hidden>
+                <label class="version-label" id="version-label" hidden>Draft version <select id="version-select"></select></label>
+                <div class="comparison-tools">
+                  <div class="view-switch" aria-label="Rewrite view">
+                    <button id="changes-view" class="selected" aria-pressed="true">Changes</button>
+                    <button id="edit-view" aria-pressed="false">Edit text</button>
+                  </div>
+                  <div class="diff-legend"><span class="removed-key">Removed</span><span class="added-key">Added</span></div>
+                </div>
+                <div id="diff-text" class="diff-text" aria-label="Rewrite with added words highlighted"></div>
+                <div class="review-scope" id="review-scope" hidden>Only the selected passage changed. The rest of the section was kept.</div>
+                <textarea id="output-text" aria-label="Edit the AI rewrite" spellcheck="true"></textarea>
+                <div class="feedback-tools" id="feedback-tools">
+                  <button class="button secondary compact" id="flag-selection-button" disabled><svg><use href="#i-note"/></svg>Flag selection</button>
+                  <small>Highlight text in the rewrite to give feedback.</small>
+                </div>
+                <div class="selection-feedback" id="selection-feedback" hidden>
+                  <div class="section-kicker">Feedback on selection</div>
+                  <blockquote id="flagged-text"></blockquote>
+                  <label for="selection-note">What needs to change?</label>
+                  <textarea id="selection-note" rows="3" placeholder="For example, this sounds too formal or changes the meaning."></textarea>
+                  <label for="preferred-text">Preferred wording <span>Optional</span></label>
+                  <textarea id="preferred-text" rows="3" placeholder="Add your correction if you have one."></textarea>
+                  <div class="focus-actions">
+                    <button class="button secondary compact" id="cancel-feedback-button">Cancel</button>
+                    <button class="button secondary compact" id="save-feedback-button">Save feedback</button>
+                    <button class="button primary compact" id="repair-feedback-button"><svg><use href="#i-spark"/></svg>Rewrite selection</button>
+                  </div>
+                </div>
+                <details class="saved-feedback" id="saved-feedback" hidden>
+                  <summary>Saved feedback</summary>
+                  <div id="saved-feedback-list"></div>
+                </details>
+                <div id="review-checks" class="review-checks"></div>
+              </div>
+            </article>
+          </div>
+
+          <div class="review-controls" id="review-controls" hidden>
+            <div class="notes-heading"><svg><use href="#i-note"/></svg><div><h3>Review notes</h3><p>Save what worked or describe a change for the next rewrite.</p></div></div>
+            <textarea id="feedback" rows="3" placeholder="For example, keep the original terminology and shorten the second sentence."></textarea>
+            <div class="control-actions">
+              <button class="button secondary" id="reopen-button" hidden>Reopen for review</button>
+              <button class="button secondary" id="skip-review-button">Skip &amp; keep original</button>
+              <button class="button secondary" id="retry-button"><svg><use href="#i-refresh"/></svg>Rewrite again</button>
+              <button class="button primary" id="approve-button"><svg><use href="#i-check"/></svg>Approve &amp; continue</button>
+            </div>
+          </div>
+          <div class="workspace-footer">
+            <div class="footer-note"><svg><use href="#i-check"/></svg><span id="save-state">Changes are saved in this browser</span><button class="usage-button" id="usage-button" hidden title="Refresh locally recorded FreeModel usage"></button></div>
+            <button class="button secondary" id="export-button" disabled><svg><use href="#i-download"/></svg>Export approved text</button>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="dialog" class="dialog"><div class="dialog-head"><h2 id="dialog-title"></h2><button class="icon-button" id="close-dialog" aria-label="Close dialog"><svg><use href="#i-close"/></svg></button></div><div id="dialog-content"></div></dialog>
+  <dialog id="preview-dialog" class="preview-dialog">
+    <div class="preview-header">
+      <div><div class="section-kicker">Document viewer</div><h2>Layout preview</h2></div>
+      <button class="icon-button" id="close-preview" aria-label="Close document preview"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div class="preview-toolbar">
+      <div class="view-switch" aria-label="Document preview mode">
+        <button data-preview-mode="original" class="selected" aria-pressed="true">Original</button>
+        <button data-preview-mode="draft" aria-pressed="false">Current draft</button>
+        <button data-preview-mode="compare" aria-pressed="false">Side by side</button>
+      </div>
+      <span id="preview-note">Original document layout</span>
+    </div>
+    <div id="preview-content" class="preview-content"></div>
+  </dialog>
+  <div class="drop-overlay" id="drop-overlay" hidden><div><svg><use href="#i-upload"/></svg><strong>Drop a document to open it</strong><span>Word, PDF, or text</span></div></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

@@ -3,6 +3,7 @@
 
 # python
 venv/
+.venv/
 __pycache__/
 *.pyc
 
@@ -17,3 +18,6 @@ data/dataset/
 data/vector_db/
 data/example_report/
 data/input/
+data/review_memory.sqlite3*
+data/token_usage.jsonl
+data/local_settings.json

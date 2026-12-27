@@ -1,14 +1,26 @@
 import asyncio
+from hashlib import sha256
+import json
+import os
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+import re
+from typing import Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request as URLRequest, urlopen
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
 
 import ghostwriter
+from ghostwriter import config, local_settings, review_memory, usage
+from .review import router as review_router
 
 app = FastAPI(
     title="GhostWriter API",
@@ -27,6 +39,310 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(review_router)
+
+
+class LocalSettingsInput(BaseModel):
+    provider: Literal["gemini", "freemodel"]
+    gemini_api_key: str | None = Field(default=None, max_length=4096)
+    freemodel_api_key: str | None = Field(default=None, max_length=4096)
+    clear_gemini: bool = False
+    clear_freemodel: bool = False
+    gemini_model: str = Field(min_length=1, max_length=160)
+    freemodel_model: str = Field(min_length=1, max_length=160)
+    freemodel_reasoning_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
+
+    @field_validator("gemini_api_key", "freemodel_api_key")
+    @classmethod
+    def validate_api_key(cls, value):
+        if value is not None and any(ord(character) < 33 or ord(character) > 126 for character in value.strip()):
+            raise ValueError("API keys must be printable characters without spaces or line breaks.")
+        return value.strip() if value is not None else None
+
+    @field_validator("gemini_model", "freemodel_model")
+    @classmethod
+    def validate_model_name(cls, value):
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", value):
+            raise ValueError("Model names may contain letters, numbers, dots, underscores, slashes, and hyphens.")
+        return value
+
+
+class ModelCatalogInput(BaseModel):
+    provider: Literal["gemini", "freemodel"]
+    api_key: str | None = Field(default=None, max_length=4096)
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_api_key(cls, value):
+        if value is not None and any(ord(character) < 33 or ord(character) > 126 for character in value.strip()):
+            raise ValueError("API keys must be printable characters without spaces or line breaks.")
+        return value.strip() if value is not None else None
+
+
+class ProviderTestInput(BaseModel):
+    provider: Literal["gemini", "freemodel"]
+    api_key: str | None = Field(default=None, max_length=4096)
+    model: str = Field(min_length=1, max_length=160)
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_api_key(cls, value):
+        if value is not None and any(ord(character) < 33 or ord(character) > 126 for character in value.strip()):
+            raise ValueError("API keys must be printable characters without spaces or line breaks.")
+        return value.strip() if value is not None else None
+
+    @field_validator("model")
+    @classmethod
+    def validate_model_name(cls, value):
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", value):
+            raise ValueError("Model names may contain letters, numbers, dots, underscores, slashes, and hyphens.")
+        return value
+
+
+def _require_local_origin(request: Request):
+    origin = request.headers.get("origin")
+    if origin and urlsplit(origin).netloc != request.url.netloc:
+        raise HTTPException(status_code=403, detail="Local settings are available only to this workspace.")
+
+
+@app.on_event("startup")
+def recover_review_jobs():
+    local_settings.apply()
+    review_memory.reset_interrupted()
+
+
+@app.get("/settings")
+def get_local_settings(request: Request):
+    _require_local_origin(request)
+    return local_settings.public_status()
+
+
+@app.put("/settings")
+def save_local_settings(data: LocalSettingsInput, request: Request):
+    _require_local_origin(request)
+    if data.clear_gemini and data.gemini_api_key and data.gemini_api_key.strip():
+        raise HTTPException(status_code=400, detail="Choose either a Gemini key or remove the saved key.")
+    if data.clear_freemodel and data.freemodel_api_key and data.freemodel_api_key.strip():
+        raise HTTPException(status_code=400, detail="Choose either a FreeModel key or remove the saved key.")
+    values = {
+        "provider": data.provider,
+        "gemini_model": data.gemini_model,
+        "freemodel_model": data.freemodel_model,
+        "freemodel_reasoning_effort": data.freemodel_reasoning_effort,
+    }
+    if data.clear_gemini:
+        values["gemini_api_key"] = ""
+    elif data.gemini_api_key and data.gemini_api_key.strip():
+        values["gemini_api_key"] = data.gemini_api_key.strip()
+    if data.clear_freemodel:
+        values["freemodel_api_key"] = ""
+    elif data.freemodel_api_key and data.freemodel_api_key.strip():
+        values["freemodel_api_key"] = data.freemodel_api_key.strip()
+    local_settings.save(values)
+    return {"status": "saved", **local_settings.public_status()}
+
+
+@app.post("/settings/models")
+def list_provider_models(data: ModelCatalogInput, request: Request):
+    _require_local_origin(request)
+    key_source = "entered in settings" if data.api_key else local_settings.key_source(data.provider)
+    env_name = config.FREEMODEL_API_KEY if data.provider == "freemodel" else config.GEMINI_API_KEY
+    api_key = (data.api_key or os.getenv(env_name, "")).strip()
+    if data.provider == "gemini" and not api_key:
+        api_key = os.getenv(config.GEMINI_API_SECRET, "").strip()
+    if not api_key:
+        return {
+            "provider": data.provider,
+            "models": [],
+            "key_source": "not configured",
+            "message": "Add an API key to load this provider's models.",
+        }
+
+    if data.provider == "freemodel":
+        url = f"{config.FREEMODEL_BASE_URL}/models"
+        headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    else:
+        url = "https://generativelanguage.googleapis.com/v1beta/models?" + urlencode({"pageSize": 1000})
+        headers = {"x-goog-api-key": api_key, "Accept": "application/json"}
+
+    try:
+        request_to_provider = URLRequest(url, headers=headers, method="GET")
+        with urlopen(request_to_provider, timeout=12) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        if exc.code in (401, 403):
+            raise HTTPException(status_code=400, detail="The provider rejected this key or model-list access.") from None
+        raise HTTPException(status_code=502, detail=f"The provider's model list returned HTTP {exc.code}.") from None
+    except (URLError, TimeoutError):
+        raise HTTPException(status_code=502, detail="Could not reach the provider model list. Try again shortly.") from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=502, detail="The provider returned an unreadable model list.") from None
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail="The provider returned an unreadable model list.")
+    entries = (payload.get("data", []) if data.provider == "freemodel" else payload.get("models", [])) or []
+    if not isinstance(entries, list):
+        raise HTTPException(status_code=502, detail="The provider returned an unreadable model list.")
+    models = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        if data.provider == "freemodel" and item.get("type") not in (None, "chat"):
+            continue
+        if data.provider == "gemini":
+            methods = item.get("supportedGenerationMethods") or []
+            if methods and "generateContent" not in methods:
+                continue
+        model_id = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
+        if not model_id:
+            continue
+        lowered_id = model_id.lower()
+        if data.provider == "gemini":
+            if not lowered_id.startswith("gemini-") or any(
+                term in lowered_id
+                for term in ("image", "-tts", "transcrib", "live", "robotics", "computer-use", "deep-research", "lyria", "nano-banana", "genie")
+            ):
+                continue
+        label = str(item.get("displayName") or item.get("name") or item.get("id") or model_id).removeprefix("models/").strip()
+        models.append({"id": model_id, "label": label})
+
+    models.sort(key=lambda model: (model["label"].lower(), model["id"].lower()))
+    return {
+        "provider": data.provider,
+        "models": models,
+        "key_source": key_source,
+        "message": None if models else "No chat models were returned for this key.",
+    }
+
+
+@app.post("/settings/test")
+def test_provider_connection(data: ProviderTestInput, request: Request):
+    _require_local_origin(request)
+    key_source = "entered in settings" if data.api_key else local_settings.key_source(data.provider)
+    env_name = config.FREEMODEL_API_KEY if data.provider == "freemodel" else config.GEMINI_API_KEY
+    api_key = (data.api_key or os.getenv(env_name, "")).strip()
+    if data.provider == "gemini" and not api_key:
+        api_key = os.getenv(config.GEMINI_API_SECRET, "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Add an API key before testing this provider.")
+
+    prompt = "Reply with OK only."
+    started = time.monotonic()
+    reported_usage = None
+    finish_reason = None
+    output_chars = 0
+    request_status = "error"
+
+    if data.provider == "gemini":
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=20_000),
+            )
+            result = client.models.generate_content(
+                model=data.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0, max_output_tokens=64),
+            )
+            try:
+                response_text = result.text
+            except Exception:
+                response_text = None
+            if not response_text:
+                return {
+                    "connected": True,
+                    "warning": True,
+                    "credential_source": key_source,
+                    "message": f"Gemini accepted the request for {data.model} using the key {key_source}, but returned no visible text. Try another text model.",
+                }
+            return {
+                "connected": True,
+                "credential_source": key_source,
+                "message": f"Connected to Gemini API with {data.model} using the key {key_source}.",
+            }
+        except Exception as exc:
+            if "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower():
+                raise HTTPException(
+                    status_code=504,
+                    detail="Gemini did not respond within 20 seconds. Retry or choose a faster text model.",
+                ) from None
+            detail = str(exc).replace(api_key, "[redacted]").strip()[:300]
+            raise HTTPException(status_code=400, detail=detail or "Gemini connection test failed.") from None
+
+    body_data = {
+        "model": data.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": 32,
+    }
+    if data.model.lower().startswith(("gemini-3", "google/gemini-3")):
+        body_data["reasoning_effort"] = data.reasoning_effort
+    provider_request = URLRequest(
+        f"{config.FREEMODEL_BASE_URL}/chat/completions",
+        data=json.dumps(body_data).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(provider_request, timeout=45) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list) or not payload["choices"]:
+            raise RuntimeError("FreeModel returned an unexpected test response.")
+        choice = payload["choices"][0]
+        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+        message = choice.get("message", {}) if isinstance(choice, dict) else {}
+        output = message.get("content", "") if isinstance(message, dict) else ""
+        output_chars = len(output) if isinstance(output, str) else 0
+        reported_usage = payload.get("usage")
+        if str(finish_reason or "").lower() in ("length", "max_tokens"):
+            request_status = "ok"
+            return {
+                "connected": True,
+                "warning": True,
+                "credential_source": key_source,
+                "message": f"FreeModel reached {data.model} using the key {key_source}, but the short test reply hit its output cap.",
+            }
+        if not output_chars:
+            request_status = "ok"
+            return {
+                "connected": True,
+                "warning": True,
+                "credential_source": key_source,
+                "message": f"FreeModel accepted the request for {data.model} using the key {key_source}, but returned no visible text.",
+            }
+        request_status = "ok"
+        return {
+            "connected": True,
+            "credential_source": key_source,
+            "message": f"Connected to FreeModel with {data.model} using the key {key_source}.",
+        }
+    except HTTPError as exc:
+        raise HTTPException(status_code=400, detail=f"FreeModel returned HTTP {exc.code}. Check the key, model, and account access.") from None
+    except (URLError, TimeoutError):
+        raise HTTPException(status_code=502, detail="Could not reach FreeModel. Check your connection and try again.") from None
+    except (UnicodeDecodeError, json.JSONDecodeError, RuntimeError) as exc:
+        detail = str(exc).replace(api_key, "[redacted]").strip()[:300]
+        raise HTTPException(status_code=400, detail=detail or "FreeModel connection test failed.") from None
+    finally:
+        usage.record(
+            model=data.model,
+            purpose="settings_test",
+            elapsed=time.monotonic() - started,
+            input_chars=len(prompt),
+            output_chars=output_chars,
+            provider_usage=reported_usage,
+            status=request_status,
+            finish_reason=finish_reason,
+            output_limit=32,
+            system_chars=0,
+            prompt_chars=len(prompt),
+        )
 
 _JOB_TTL = 1800.0
 _jobs: dict[str, dict] = {}
@@ -56,14 +372,30 @@ def _new_job(kind: str, filename: str | None = None) -> dict:
     return job
 
 
+def _job_fingerprint(kind, content, prompt, filename=""):
+    digest = sha256()
+    for value in (kind, filename, prompt, content):
+        data = value if isinstance(value, bytes) else value.encode("utf8")
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def _active_job(fingerprint):
+    return next((job for job in _jobs.values()
+                 if job.get("fingerprint") == fingerprint and job["status"] in ("pending", "running")), None)
+
+
 def _cleanup_jobs():
     now = time.time()
     for jid in [j for j, jb in list(_jobs.items()) if now - jb["created"] > _JOB_TTL]:
         _jobs.pop(jid, None)
 
 
-def _do_text_rewrite(draft: str, system_prompt: str) -> str:
-    result = ghostwriter.rewrite.rewrite_document(draft, system_prompt)
+def _do_text_rewrite(draft: str, system_prompt: str, use_examples=False) -> str:
+    if use_examples:
+        system_prompt = review_memory.augment_prompt(system_prompt, draft)
+    result = ghostwriter.rewrite.rewrite_document(draft, system_prompt, force_rewrite=True)
 
     output_dir = Path("data/rewritten")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -74,13 +406,18 @@ def _do_text_rewrite(draft: str, system_prompt: str) -> str:
     return result
 
 
-def _do_file_rewrite(file_bytes: bytes, filename: str, system_prompt: str) -> bytes:
+def _do_file_rewrite(file_bytes: bytes, filename: str, system_prompt: str, use_examples=False) -> bytes:
     suffix = Path(filename).suffix.lower()
 
     if suffix == ".docx":
+        source = ghostwriter.parse.parse_docx(file_bytes)
+        if use_examples:
+            system_prompt = review_memory.augment_prompt(system_prompt, source)
         result_bytes = ghostwriter.rewrite.rewrite_docx(file_bytes, system_prompt)
     else:
         text = ghostwriter.parse.parse_pdf(file_bytes)
+        if use_examples:
+            system_prompt = review_memory.augment_prompt(system_prompt, text)
         result = ghostwriter.rewrite.rewrite_document(text, system_prompt)
         result_bytes = ghostwriter.parse._make_docx_from_text(result)
 
@@ -92,18 +429,6 @@ def _do_file_rewrite(file_bytes: bytes, filename: str, system_prompt: str) -> by
     output_path.write_bytes(result_bytes)
 
     return result_bytes
-
-
-def _is_transient_error(e: Exception) -> bool:
-    msg = str(e)
-    name = type(e).__name__
-    return any(
-        t in msg
-        for t in ("503", "UNAVAILABLE", "500", "INTERNAL", "429", "RESOURCE_EXHAUSTED", "quota", "rate limit", "RATE_LIMIT", "disconnected")
-    ) or any(
-        t in name
-        for t in ("Connect", "Timeout", "Protocol", "RemoteProtocol", "Network")
-    )
 
 
 def _friendly_error(e: Exception) -> str:
@@ -122,238 +447,41 @@ async def _run_job(job_id: str):
     def _run_once():
         if job["kind"] == "text":
             return asyncio.to_thread(
-                _do_text_rewrite, job["draft"], job["system_prompt"]
+                _do_text_rewrite, job["draft"], job["system_prompt"], job["use_examples"]
             )
         return asyncio.to_thread(
-            _do_file_rewrite, job["file_bytes"], job["filename"], job["system_prompt"]
+            _do_file_rewrite, job["file_bytes"], job["filename"], job["system_prompt"], job["use_examples"]
         )
 
-    backoffs = [30, 60]
-    for attempt in range(3):
-        try:
-            job["result"] = await _run_once()
-            job["status"] = "done"
-            return
-        except Exception as e:
-            if not _is_transient_error(e) or attempt >= len(backoffs):
-                job["status"] = "error"
-                job["error"] = _friendly_error(e)
-                return
-            time.sleep(backoffs[attempt])
+    try:
+        job["result"] = await _run_once()
+        job["status"] = "done"
+    except Exception as e:
+        # Retrying the entire job can repeat every already-billed completion.
+        job["status"] = "error"
+        job["error"] = _friendly_error(e)
 
-    job["status"] = "error"
-    job["error"] = (
-        "The rewrite could not be completed because Gemini was temporarily "
-        "overloaded or rate-limited after several attempts. Please wait a few "
-        "minutes and try again."
-    )
+
+@app.get("/usage/today")
+def usage_today():
+    day = datetime.now(timezone.utc).date().isoformat()
+    groups = usage.summarize(day)
+    return {
+        "enabled": config.LLM_PROVIDER == "freemodel", "day": day, "groups": groups,
+        "calls": sum(group["calls"] for group in groups.values()),
+        "reported_tokens": sum(group["reported_tokens"] for group in groups.values()),
+        "unreported_calls": sum(group["unreported_calls"] for group in groups.values()),
+    }
+
+
+_WORKSPACE_DIR = Path(__file__).resolve().parent / "workspace"
+app.mount("/workspace", StaticFiles(directory=_WORKSPACE_DIR), name="workspace")
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def index():
-    return """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GhostWriter</title>
-<style>
-  * { box-sizing: border-box; }
-  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #f5f6fa; color: #222; }
-  .wrap { max-width: 760px; margin: 0 auto; padding: 32px 20px; }
-  h1 { font-size: 24px; margin: 0 0 4px; }
-  .sub { color: #666; margin-bottom: 24px; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
-  .tab { padding: 8px 18px; border: 1px solid #ccc; background: #fff; border-radius: 8px; cursor: pointer; font-size: 14px; }
-  .tab.active { background: #2563eb; color: #fff; border-color: #2563eb; }
-  .panel { display: none; background: #fff; border: 1px solid #e2e4ea; border-radius: 12px; padding: 20px; }
-  .panel.active { display: block; }
-  .drop { border: 2px dashed #bbb; border-radius: 10px; padding: 28px; text-align: center; color: #555; cursor: pointer; }
-  .drop.drag { border-color: #2563eb; background: #eff6ff; }
-  label { display: block; font-weight: 600; font-size: 14px; margin: 14px 0 6px; }
-  textarea { width: 100%; min-height: 180px; padding: 10px; border: 1px solid #ccc; border-radius: 8px; font: 14px/1.5 inherit; resize: vertical; }
-  button.rewrite { margin-top: 16px; padding: 10px 24px; background: #2563eb; color: #fff; border: none; border-radius: 8px; font-size: 15px; cursor: pointer; }
-  button.rewrite:disabled { background: #9ca3af; cursor: not-allowed; }
-  button.copy { margin-top: 8px; padding: 6px 14px; background: #eee; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; cursor: pointer; }
-  .status { margin-top: 14px; font-size: 14px; min-height: 20px; }
-  .status.ok { color: #16a34a; }
-  .status.err { color: #dc2626; }
-  .output { margin-top: 16px; }
-  .out-label { font-weight: 600; font-size: 14px; margin-bottom: 6px; }
-  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #2563eb; border-top-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>GhostWriter</h1>
-  <p class="sub">Rewrite documents in the author's voice</p>
-
-  <div class="tabs">
-    <button class="tab active" data-tab="file">Upload File</button>
-    <button class="tab" data-tab="text">Paste Text</button>
-  </div>
-
-  <div class="panel active" id="panel-file">
-    <div class="drop" id="drop">
-      <p><strong>Drag &amp; drop</strong> a .docx or .pdf here, or click to browse</p>
-      <input type="file" id="fileInput" accept=".docx,.pdf" style="display:none">
-    </div>
-    <div id="fileMeta" style="margin-top:10px;font-size:14px;color:#555"></div>
-    <button class="rewrite" id="fileBtn">Rewrite</button>
-    <div class="status" id="fileStatus"></div>
-  </div>
-
-  <div class="panel" id="panel-text">
-    <label for="textInput">Paste your draft below</label>
-    <textarea id="textInput" placeholder="Paste the document text you want rewritten..."></textarea>
-    <button class="rewrite" id="textBtn">Rewrite</button>
-    <div class="status" id="textStatus"></div>
-    <div class="output" id="textOutput" style="display:none">
-      <div class="out-label">Rewritten text</div>
-      <textarea id="textResult" readonly></textarea>
-      <button class="copy" id="copyBtn">Copy</button>
-    </div>
-  </div>
-</div>
-
-<script>
-var tabs = document.querySelectorAll('.tab');
-tabs.forEach(function(tab) {
-  tab.addEventListener('click', function() {
-    tabs.forEach(function(t) { t.classList.remove('active'); });
-    document.querySelectorAll('.panel').forEach(function(p) { p.classList.remove('active'); });
-    tab.classList.add('active');
-    document.getElementById('panel-' + tab.dataset.tab).classList.add('active');
-  });
-});
-
-function setStatus(el, msg, type) {
-  el.className = 'status' + (type ? ' ' + type : '');
-  el.innerHTML = msg;
-}
-
-function pollJob(jobId, kind) {
-  return fetch('/rewrite/' + jobId).then(function(resp) {
-    if (!resp.ok) { throw new Error('Status ' + resp.status + ': failed to check rewrite job'); }
-    return resp.json();
-  }).then(function(job) {
-    if (job.status === 'error') { throw new Error(job.error || 'Rewrite failed'); }
-    if (job.status === 'done') {
-      if (kind === 'file') {
-        return fetch(job.download_url).then(function(r) {
-          if (!r.ok) { throw new Error('Status ' + r.status + ': download failed'); }
-          var cd = r.headers.get('Content-Disposition') || '';
-          var name = 'rewritten.docx';
-          var m = cd.match(/filename="([^"]+)"/);
-          if (m) name = m[1];
-          return r.blob().then(function(blob) { return { blob: blob, name: name }; });
-        });
-      }
-      return job.rewritten;
-    }
-    return new Promise(function(resolve) {
-      setTimeout(function() { resolve(pollJob(jobId, kind)); }, 3000);
-    });
-  });
-}
-
-var drop = document.getElementById('drop');
-var fileInput = document.getElementById('fileInput');
-var fileMeta = document.getElementById('fileMeta');
-var fileBtn = document.getElementById('fileBtn');
-var fileStatus = document.getElementById('fileStatus');
-
-drop.addEventListener('click', function() { fileInput.click(); });
-drop.addEventListener('dragover', function(e) { e.preventDefault(); drop.classList.add('drag'); });
-drop.addEventListener('dragleave', function() { drop.classList.remove('drag'); });
-drop.addEventListener('drop', function(e) { e.preventDefault(); drop.classList.remove('drag'); fileInput.files = e.dataTransfer.files; showFile(); });
-fileInput.addEventListener('change', showFile);
-
-function showFile() {
-  var f = fileInput.files[0];
-  if (!f) { fileMeta.textContent = ''; return; }
-  fileMeta.textContent = f.name + ' (' + (f.size / 1024).toFixed(1) + ' KB)';
-}
-
-fileBtn.addEventListener('click', function() {
-  var f = fileInput.files[0];
-  if (!f) { setStatus(fileStatus, 'Choose a file first', 'err'); return; }
-
-  var fd = new FormData();
-  fd.append('file', f);
-  fileBtn.disabled = true;
-  setStatus(fileStatus, '<span class="spinner"></span>Rewriting... (this may take a minute)');
-
-  fetch('/rewrite', { method: 'POST', body: fd })
-    .then(function(resp) {
-      if (!resp.ok) {
-        return resp.text().then(function(txt) {
-          var detail = 'Rewrite failed';
-          try { detail = JSON.parse(txt).detail || detail; }
-          catch (e) { detail = txt.slice(0, 200) || detail; }
-          throw new Error('Status ' + resp.status + ': ' + detail);
-        });
-      }
-      return resp.json();
-    })
-    .then(function(job) { return pollJob(job.job_id, 'file'); })
-    .then(function(r) {
-      var url = URL.createObjectURL(r.blob);
-      var a = document.createElement('a');
-      a.href = url; a.download = r.name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(function() { URL.revokeObjectURL(url); }, 4000);
-      setStatus(fileStatus, 'Done — downloading ' + r.name, 'ok');
-    })
-    .catch(function(err) { setStatus(fileStatus, err.message, 'err'); })
-    .finally(function() { fileBtn.disabled = false; });
-});
-
-var textBtn = document.getElementById('textBtn');
-var textInput = document.getElementById('textInput');
-var textStatus = document.getElementById('textStatus');
-var textOutput = document.getElementById('textOutput');
-var textResult = document.getElementById('textResult');
-
-textBtn.addEventListener('click', function() {
-  var draft = textInput.value.trim();
-  if (!draft) { setStatus(textStatus, 'Paste some text first', 'err'); return; }
-
-  var fd = new FormData();
-  fd.append('draft', draft);
-  textBtn.disabled = true;
-  setStatus(textStatus, '<span class="spinner"></span>Rewriting... (this may take a minute)');
-  textOutput.style.display = 'none';
-
-  fetch('/rewrite', { method: 'POST', body: fd })
-    .then(function(resp) {
-      if (!resp.ok) {
-        return resp.text().then(function(txt) {
-          var detail = 'Rewrite failed';
-          try { detail = JSON.parse(txt).detail || detail; }
-          catch (e) { detail = txt.slice(0, 200) || detail; }
-          throw new Error('Status ' + resp.status + ': ' + detail);
-        });
-      }
-      return resp.json();
-    })
-    .then(function(job) { return pollJob(job.job_id, 'text'); })
-    .then(function(rewritten) {
-      textResult.value = rewritten;
-      textOutput.style.display = 'block';
-      setStatus(textStatus, 'Done', 'ok');
-    })
-    .catch(function(err) { setStatus(textStatus, err.message, 'err'); })
-    .finally(function() { textBtn.disabled = false; });
-});
-
-document.getElementById('copyBtn').addEventListener('click', function() {
-  navigator.clipboard.writeText(textResult.value);
-});
-</script>
-</body>
-</html>"""
+    template = (_WORKSPACE_DIR / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse(template)
 
 
 @app.get("/health", include_in_schema=False)
@@ -406,11 +534,15 @@ async def rewrite(
         None,
         description="Optional. Replaces the default author-style system prompt used for rewriting.",
     ),
+    prompt_suffix: str = Form("", max_length=4000),
+    use_examples: bool = Form(False),
 ):
     if not file and not draft:
         raise HTTPException(status_code=400, detail="Provide either 'draft' text or a 'file' upload")
 
-    system_prompt = system_prompt_override or ghostwriter.style.load_prompt()
+    system_prompt = ghostwriter.style.normalize_prompt(system_prompt_override or ghostwriter.style.load_prompt())
+    if prompt_suffix.strip():
+        system_prompt += "\n\n" + ghostwriter.style.normalize_prompt(prompt_suffix.strip())
     _cleanup_jobs()
 
     if file:
@@ -432,6 +564,10 @@ async def rewrite(
                     detail="Not a valid .docx file (is it an image or an HTML document renamed to .docx?)",
                 )
 
+        fingerprint = _job_fingerprint("file", file_bytes, system_prompt + str(use_examples), filename)
+        existing = _active_job(fingerprint)
+        if existing:
+            return JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
         job = _new_job("file", filename=filename)
         job["file_bytes"] = file_bytes
         job["system_prompt"] = system_prompt
@@ -439,10 +575,16 @@ async def rewrite(
     else:
         if not draft.strip():
             raise HTTPException(status_code=400, detail="draft must not be empty")
+        fingerprint = _job_fingerprint("text", draft, system_prompt + str(use_examples))
+        existing = _active_job(fingerprint)
+        if existing:
+            return JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
         job = _new_job("text")
         job["draft"] = draft
         job["system_prompt"] = system_prompt
 
+    job["fingerprint"] = fingerprint
+    job["use_examples"] = use_examples
     asyncio.create_task(_run_job(job["id"]))
     return JSONResponse(status_code=202, content={"job_id": job["id"], "status": "running"})
 
