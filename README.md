@@ -1,6 +1,6 @@
-# GhostWriter
+# WordPI
 
-AI ghostwriting assistant that rewrites documents in a specific author's voice. It rewrites individual sentences with a similarity gate so the output keeps your meaning but avoids verbatim AI-sounding text.
+WordPI is a document rewriting assistant that adapts text to a specific author's voice while preserving meaning and avoiding unchanged wording.
 
 ## Features
 
@@ -26,7 +26,7 @@ Create a `.env` file:
 ```
 GEMINI_API_KEY=your_gemini_key
 GROQ_API_KEY=your_groq_key
-GHOSTWRITER_CHUNK_SIZE=40
+GHOSTWRITER_CHUNK_SIZE=8
 ```
 
 The style prompt lives in `data/style_prompt.txt` and the RAG vector DB in `data/vector_db/`. If the DB is missing, build it from `data/dataset/`:
@@ -101,10 +101,9 @@ Errors return JSON with a `detail` field: `400` for missing/empty input or unsup
 | `FREEMODEL_OUTPUT_LIMIT` | `4096` | Maximum requested output tokens per call, including reasoning if counted by the provider |
 | `FREEMODEL_INPUT_CHAR_LIMIT` | `16000` | Reject larger requests locally before sending them |
 | `FREEMODEL_REASONING_EFFORT` | `minimal` | Gemini 3 reasoning level sent through FreeModel's chat-completions endpoint |
-| `GHOSTWRITER_CHUNK_SIZE` | `16` | Maximum sentences per rewrite request |
-| `GHOSTWRITER_CHUNK_WORDS` | `500` | Target maximum words per request, except for a single longer sentence |
+| `GHOSTWRITER_CHUNK_SIZE` | `8` | Maximum sentences per rewrite request |
 | `GHOSTWRITER_MAX_WORKERS` | `4` | Chunks rewritten in parallel (one LLM call per worker) |
-| `GHOSTWRITER_KEEP_RATIO` | `0.4` | Fraction of sentences kept verbatim |
+| `GHOSTWRITER_KEEP_RATIO` | `0` | Fraction of sentences kept verbatim |
 | `GHOSTWRITER_TEMPERATURE` | `0.8` | Sampling temperature |
 
 To use Gemini through FreeModel, set `GHOSTWRITER_PROVIDER=freemodel` and provide
@@ -121,7 +120,7 @@ This uses stored examples in model prompts. It does not change the model's weigh
 
 ## Performance / timeouts
 
-The bundled voice guide is compacted before model calls. Rewrite batches include only nearby context and use a bounded output allowance. Missing responses and unchanged sentences receive limited retries. A failed job is not automatically restarted in full. Parallel workers reduce elapsed time without reducing tokens.
+The full author voice guide is included with rewrite calls. Batches contain up to eight sentences, and near-copies receive up to two additional rewrite attempts. This favors voice matching and distinct wording over minimum token use. A failed job is not automatically restarted in full. Parallel workers reduce elapsed time without reducing tokens.
 
 The workspace footer displays locally recorded, provider-reported FreeModel usage for the current UTC day. Click it to refresh. For a breakdown, run
 
