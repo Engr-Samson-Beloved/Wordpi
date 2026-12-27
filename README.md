@@ -9,8 +9,9 @@ WordPI is a document rewriting assistant that adapts text to a specific author's
 - Keeps headings, paragraphs and document structure intact for `.docx` output
 - Rejoins sentences that were split across paragraphs (e.g. a continuation paragraph starting lowercase after one that doesn't end with punctuation)
 - RAG retrieval over an embedded document library (ChromaDB + sentence-transformers)
-- Model rotation with retry/fallback across Gemini and Groq
-- Automatic fallback to Groq when the Gemini quota is exhausted (if `GROQ_API_KEY` is set)
+- Gemini, FreeModel, and Groq can each be selected as the primary provider in Local API settings
+- GPT-OSS 120B is the default Groq model, with streamed output and configurable reasoning effort
+- Automatic Groq fallback remains available when Gemini reports a model or server error
 - FastAPI service with auto-generated Swagger docs at `/docs`
 
 ## Setup
@@ -92,8 +93,12 @@ Errors return JSON with a `detail` field: `400` for missing/empty input or unsup
 | Variable | Default | Description |
 |---|---|---|
 | `GEMINI_API_KEY` | — | Gemini API key |
-| `GROQ_API_KEY` | — | Groq API key (fallback provider) |
-| `GHOSTWRITER_PROVIDER` | `gemini` | Primary LLM provider |
+| `GROQ_API_KEY` | — | Groq API key for direct use or Gemini fallback |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Groq chat model used when Groq is selected as the active provider |
+| `GROQ_REASONING_EFFORT` | `medium` | GPT-OSS reasoning level when Groq is selected |
+| `GROQ_MAX_COMPLETION_TOKENS` | `2048` | Maximum completion tokens requested per Groq call |
+| `GROQ_TEMPERATURE` | `1` | Sampling temperature for direct Groq requests |
+| `GHOSTWRITER_PROVIDER` | `gemini` | Primary provider (`gemini`, `freemodel`, or `groq`) |
 | `GEMINI_MODEL` | `gemini-3.6-flash` | Gemini model name |
 | `FREEMODEL_API_KEY` | — | FreeModel API key for its OpenAI-compatible endpoint |
 | `FREEMODEL_BASE_URL` | `https://freemodel.in/v1` | FreeModel API base URL |
@@ -109,6 +114,11 @@ Errors return JSON with a `detail` field: `400` for missing/empty input or unsup
 To use Gemini through FreeModel, set `GHOSTWRITER_PROVIDER=freemodel` and provide
 `FREEMODEL_API_KEY`. The model ID must be available to your key in FreeModel's
 `/v1/models` catalogue.
+
+Groq can be selected in Local API settings, where you can paste a key, load the
+models available to it, test the selected model, and save it for local rewrites.
+The saved key is stored in the local settings file with owner-only permissions.
+You can also use `GROQ_API_KEY` and the Groq environment settings above.
 
 ## Passage feedback
 

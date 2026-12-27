@@ -1581,7 +1581,7 @@
     providerLabel.append(document.createTextNode('Active provider'));
     const provider = document.createElement('select');
     provider.className = 'settings-control';
-    [['freemodel', 'FreeModel · Gemini + Luna'], ['gemini', 'Gemini API']].forEach(([value, label]) => {
+    [['freemodel', 'FreeModel · Gemini + Luna'], ['gemini', 'Gemini API'], ['groq', 'Groq API']].forEach(([value, label]) => {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = label;
@@ -1591,6 +1591,7 @@
     content.append(providerLabel);
     const geminiModel = modelField('Gemini model');
     const freemodelModel = modelField('FreeModel model');
+    const groqModel = modelField('Groq model');
     const reasoningLabel = document.createElement('label');
     reasoningLabel.className = 'settings-field';
     reasoningLabel.append(document.createTextNode('Gemini reasoning effort through FreeModel'));
@@ -1604,6 +1605,19 @@
     });
     reasoningLabel.append(reasoning);
     content.append(reasoningLabel);
+    const groqReasoningLabel = document.createElement('label');
+    groqReasoningLabel.className = 'settings-field';
+    groqReasoningLabel.append(document.createTextNode('Groq reasoning effort'));
+    const groqReasoning = document.createElement('select');
+    groqReasoning.className = 'settings-control';
+    [['low', 'Low · faster, lighter'], ['medium', 'Medium · balanced'], ['high', 'High · deeper reasoning']].forEach(([value, label]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      groqReasoning.append(option);
+    });
+    groqReasoningLabel.append(groqReasoning);
+    content.append(groqReasoningLabel);
     const pricingNote = document.createElement('p');
     pricingNote.className = 'settings-pricing-note';
     pricingNote.textContent = 'FreeModel model costs vary. Review the current rate for the selected model before rewriting. ';
@@ -1634,6 +1648,16 @@
     clearFreeModel.type = 'checkbox';
     clearFreeModelLabel.append(clearFreeModel, document.createTextNode('Remove saved FreeModel key · use environment key if available'));
     content.append(clearFreeModelLabel);
+    const groqKey = field('Groq API key', 'password');
+    const groqKeySource = document.createElement('small');
+    groqKeySource.className = 'settings-key-source';
+    groqKey.parentElement.append(groqKeySource);
+    const clearGroqLabel = document.createElement('label');
+    clearGroqLabel.className = 'settings-check';
+    const clearGroq = document.createElement('input');
+    clearGroq.type = 'checkbox';
+    clearGroqLabel.append(clearGroq, document.createTextNode('Remove saved Groq key · use environment key if available'));
+    content.append(clearGroqLabel);
     const updateKeySource = (keyInput, clearInput, sourceNode, storedSource) => {
       if (keyInput.value.trim()) {
         sourceNode.textContent = 'A key pasted here is used for model loading and Test connection. Save it to use it for rewrites.';
@@ -1649,10 +1673,13 @@
     };
     let geminiStoredSource = 'not configured';
     let freemodelStoredSource = 'not configured';
+    let groqStoredSource = 'not configured';
     geminiKey.addEventListener('input', () => updateKeySource(geminiKey, clearGemini, geminiKeySource, geminiStoredSource));
     freemodelKey.addEventListener('input', () => updateKeySource(freemodelKey, clearFreeModel, freemodelKeySource, freemodelStoredSource));
+    groqKey.addEventListener('input', () => updateKeySource(groqKey, clearGroq, groqKeySource, groqStoredSource));
     clearGemini.addEventListener('change', () => updateKeySource(geminiKey, clearGemini, geminiKeySource, geminiStoredSource));
     clearFreeModel.addEventListener('change', () => updateKeySource(freemodelKey, clearFreeModel, freemodelKeySource, freemodelStoredSource));
+    clearGroq.addEventListener('change', () => updateKeySource(groqKey, clearGroq, groqKeySource, groqStoredSource));
     const setCurrentModel = (control, value) => {
       const option = document.createElement('option');
       option.value = value || '';
@@ -1709,6 +1736,7 @@
     };
     geminiModel.refresh.addEventListener('click', () => loadModels('gemini', geminiModel, geminiKey));
     freemodelModel.refresh.addEventListener('click', () => loadModels('freemodel', freemodelModel, freemodelKey));
+    groqModel.refresh.addEventListener('click', () => loadModels('groq', groqModel, groqKey));
     const save = document.createElement('button');
     save.type = 'button';
     save.className = 'button primary';
@@ -1748,13 +1776,24 @@
     content.insertBefore(freemodelCard, freemodelModel.wrap);
     freemodelCard.append(freemodelModel.wrap, freemodelKey.parentElement, clearFreeModelLabel, reasoningLabel, pricingNote);
 
+    const groqCard = document.createElement('section');
+    groqCard.className = 'settings-provider-card';
+    const groqHeading = document.createElement('h3');
+    groqHeading.textContent = 'Groq';
+    const groqDescription = document.createElement('p');
+    groqDescription.textContent = 'Use Groq-hosted chat models. GPT-OSS 120B is selected by default with medium reasoning.';
+    groqCard.append(groqHeading, groqDescription);
+    content.insertBefore(groqCard, groqModel.wrap);
+    groqCard.append(groqModel.wrap, groqKey.parentElement, clearGroqLabel, groqReasoningLabel);
+
     const cardGrid = document.createElement('div');
     cardGrid.className = 'settings-provider-grid';
     content.insertBefore(cardGrid, geminiCard);
-    cardGrid.append(geminiCard, freemodelCard);
+    cardGrid.append(geminiCard, freemodelCard, groqCard);
     const updateActiveProvider = () => {
       geminiCard.classList.toggle('is-active', provider.value === 'gemini');
       freemodelCard.classList.toggle('is-active', provider.value === 'freemodel');
+      groqCard.classList.toggle('is-active', provider.value === 'groq');
     };
     provider.addEventListener('change', updateActiveProvider);
     save.disabled = true;
@@ -1766,18 +1805,25 @@
       updateActiveProvider();
       setCurrentModel(geminiModel, current.gemini_model);
       setCurrentModel(freemodelModel, current.freemodel_model);
+      setCurrentModel(groqModel, current.groq_model || 'openai/gpt-oss-120b');
       reasoning.value = current.freemodel_reasoning_effort || 'minimal';
+      groqReasoning.value = current.groq_reasoning_effort || 'medium';
       geminiKey.placeholder = current.gemini_configured ? 'Saved · paste to replace' : 'Paste Gemini API key';
       freemodelKey.placeholder = current.freemodel_configured ? 'Saved · paste to replace' : 'Paste FreeModel API key';
+      groqKey.placeholder = current.groq_configured ? 'Saved · paste to replace' : 'Paste Groq API key';
       geminiStoredSource = current.gemini_key_source || (current.gemini_configured ? 'environment' : 'not configured');
       freemodelStoredSource = current.freemodel_key_source || (current.freemodel_configured ? 'environment' : 'not configured');
+      groqStoredSource = current.groq_key_source || (current.groq_configured ? 'environment' : 'not configured');
       updateKeySource(geminiKey, clearGemini, geminiKeySource, geminiStoredSource);
       updateKeySource(freemodelKey, clearFreeModel, freemodelKeySource, freemodelStoredSource);
+      updateKeySource(groqKey, clearGroq, groqKeySource, groqStoredSource);
       status.textContent = 'Gemini key ' + (current.gemini_configured ? 'configured' : 'not set') +
-        ' · FreeModel key ' + (current.freemodel_configured ? 'configured' : 'not set');
+        ' · FreeModel key ' + (current.freemodel_configured ? 'configured' : 'not set') +
+        ' · Groq key ' + (current.groq_configured ? 'configured' : 'not set');
       save.disabled = false;
       loadModels('gemini', geminiModel, geminiKey);
       loadModels('freemodel', freemodelModel, freemodelKey);
+      loadModels('groq', groqModel, groqKey);
     } catch (error) {
       status.textContent = error.message;
       status.classList.add('is-error');
@@ -1785,11 +1831,14 @@
     }
     clearGemini.addEventListener('change', () => { geminiKey.disabled = clearGemini.checked; });
     clearFreeModel.addEventListener('change', () => { freemodelKey.disabled = clearFreeModel.checked; });
+    clearGroq.addEventListener('change', () => { groqKey.disabled = clearGroq.checked; });
     testButton.addEventListener('click', async () => {
-      const useGemini = provider.value === 'gemini';
-      const keyInput = useGemini ? geminiKey : freemodelKey;
-      const clearSaved = useGemini ? clearGemini : clearFreeModel;
-      const model = useGemini ? geminiModel.select.value : freemodelModel.select.value;
+      const providerName = provider.value;
+      const isGemini = providerName === 'gemini';
+      const isGroq = providerName === 'groq';
+      const keyInput = isGemini ? geminiKey : isGroq ? groqKey : freemodelKey;
+      const clearSaved = isGemini ? clearGemini : isGroq ? clearGroq : clearFreeModel;
+      const model = isGemini ? geminiModel.select.value : isGroq ? groqModel.select.value : freemodelModel.select.value;
       if (!model) {
         status.textContent = 'Choose a model before testing.';
         status.classList.add('is-error');
@@ -1803,7 +1852,7 @@
       testButton.disabled = true;
       save.disabled = true;
       status.classList.remove('is-error');
-      status.textContent = useGemini ? 'Testing Gemini API · up to 20 seconds…' : 'Testing FreeModel…';
+      status.textContent = isGemini ? 'Testing Gemini API · up to 20 seconds…' : isGroq ? 'Testing Groq…' : 'Testing FreeModel…';
       try {
         const response = await fetch('/settings/test', {
           method: 'POST',
@@ -1812,7 +1861,7 @@
             provider: provider.value,
             api_key: keyInput.value.trim() || null,
             model,
-            reasoning_effort: reasoning.value
+            reasoning_effort: isGroq ? groqReasoning.value : reasoning.value
           })
         });
         const result = await response.json();
@@ -1839,27 +1888,37 @@
             provider: provider.value,
             gemini_model: geminiModel.select.value,
             freemodel_model: freemodelModel.select.value,
+            groq_model: groqModel.select.value,
             freemodel_reasoning_effort: reasoning.value,
+            groq_reasoning_effort: groqReasoning.value,
             gemini_api_key: geminiKey.value,
             freemodel_api_key: freemodelKey.value,
+            groq_api_key: groqKey.value,
             clear_gemini: clearGemini.checked,
-            clear_freemodel: clearFreeModel.checked
+            clear_freemodel: clearFreeModel.checked,
+            clear_groq: clearGroq.checked
           })
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.detail || 'Settings could not be saved.');
         geminiKey.value = '';
         freemodelKey.value = '';
+        groqKey.value = '';
         clearGemini.checked = false;
         clearFreeModel.checked = false;
+        clearGroq.checked = false;
         geminiKey.disabled = false;
         freemodelKey.disabled = false;
+        groqKey.disabled = false;
         geminiKey.placeholder = result.gemini_configured ? 'Saved · paste to replace' : 'Paste Gemini API key';
         freemodelKey.placeholder = result.freemodel_configured ? 'Saved · paste to replace' : 'Paste FreeModel API key';
+        groqKey.placeholder = result.groq_configured ? 'Saved · paste to replace' : 'Paste Groq API key';
         geminiStoredSource = result.gemini_key_source || (result.gemini_configured ? 'saved locally' : 'not configured');
         freemodelStoredSource = result.freemodel_key_source || (result.freemodel_configured ? 'saved locally' : 'not configured');
+        groqStoredSource = result.groq_key_source || (result.groq_configured ? 'saved locally' : 'not configured');
         updateKeySource(geminiKey, clearGemini, geminiKeySource, geminiStoredSource);
         updateKeySource(freemodelKey, clearFreeModel, freemodelKeySource, freemodelStoredSource);
+        updateKeySource(groqKey, clearGroq, groqKeySource, groqStoredSource);
         status.textContent = 'Saved. Active provider: ' + result.provider + '.';
         refreshUsage();
       } catch (error) {

@@ -12,6 +12,7 @@ _LOCK = threading.Lock()
 _KEY_NAMES = {
     "gemini_api_key": config.GEMINI_API_KEY,
     "freemodel_api_key": config.FREEMODEL_API_KEY,
+    "groq_api_key": config.GROQ_API_KEY,
 }
 _ENVIRONMENT_KEYS = {
     env_name: os.getenv(env_name, "")
@@ -51,6 +52,8 @@ def _apply(values):
         ("gemini_model", "GEMINI_MODEL", "GEMINI_MODEL"),
         ("freemodel_model", "FREEMODEL_MODEL", "FREEMODEL_MODEL"),
         ("freemodel_reasoning_effort", "FREEMODEL_REASONING_EFFORT", "FREEMODEL_REASONING_EFFORT"),
+        ("groq_model", "GROQ_MODEL", "GROQ_MODEL"),
+        ("groq_reasoning_effort", "GROQ_REASONING_EFFORT", "GROQ_REASONING_EFFORT"),
     ):
         if values.get(field):
             value = str(values[field])
@@ -71,7 +74,10 @@ def save(settings):
         for field in _KEY_NAMES:
             if field in settings:
                 values[field] = settings[field]
-        for field in ("provider", "gemini_model", "freemodel_model", "freemodel_reasoning_effort"):
+        for field in (
+            "provider", "gemini_model", "freemodel_model", "freemodel_reasoning_effort",
+            "groq_model", "groq_reasoning_effort",
+        ):
             if settings.get(field):
                 values[field] = settings[field]
         _PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -97,19 +103,25 @@ def public_status():
     values = _read()
     gemini_local = bool(str(values.get("gemini_api_key", "")).strip())
     freemodel_local = bool(str(values.get("freemodel_api_key", "")).strip())
+    groq_local = bool(str(values.get("groq_api_key", "")).strip())
     gemini_environment = bool(
         os.getenv(config.GEMINI_API_KEY, "").strip() or os.getenv(config.GEMINI_API_SECRET, "").strip()
     )
     freemodel_environment = bool(os.getenv(config.FREEMODEL_API_KEY, "").strip())
+    groq_environment = bool(os.getenv(config.GROQ_API_KEY, "").strip())
     return {
         "provider": config.LLM_PROVIDER,
         "gemini_configured": gemini_local or gemini_environment,
         "freemodel_configured": freemodel_local or freemodel_environment,
+        "groq_configured": groq_local or groq_environment,
         "gemini_key_source": "saved locally" if gemini_local else "environment" if gemini_environment else "not configured",
         "freemodel_key_source": "saved locally" if freemodel_local else "environment" if freemodel_environment else "not configured",
+        "groq_key_source": "saved locally" if groq_local else "environment" if groq_environment else "not configured",
         "gemini_model": config.GEMINI_MODEL,
         "freemodel_model": config.FREEMODEL_MODEL,
         "freemodel_reasoning_effort": config.FREEMODEL_REASONING_EFFORT,
+        "groq_model": config.GROQ_MODEL,
+        "groq_reasoning_effort": config.GROQ_REASONING_EFFORT,
     }
 
 
@@ -119,4 +131,6 @@ def key_source(provider):
         return status["gemini_key_source"]
     if provider == "freemodel":
         return status["freemodel_key_source"]
+    if provider == "groq":
+        return status["groq_key_source"]
     return "not configured"

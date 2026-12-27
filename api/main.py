@@ -43,23 +43,27 @@ app.include_router(review_router)
 
 
 class LocalSettingsInput(BaseModel):
-    provider: Literal["gemini", "freemodel"]
+    provider: Literal["gemini", "freemodel", "groq"]
     gemini_api_key: str | None = Field(default=None, max_length=4096)
     freemodel_api_key: str | None = Field(default=None, max_length=4096)
+    groq_api_key: str | None = Field(default=None, max_length=4096)
     clear_gemini: bool = False
     clear_freemodel: bool = False
+    clear_groq: bool = False
     gemini_model: str = Field(min_length=1, max_length=160)
     freemodel_model: str = Field(min_length=1, max_length=160)
+    groq_model: str = Field(default=config.GROQ_MODEL, min_length=1, max_length=160)
     freemodel_reasoning_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
+    groq_reasoning_effort: Literal["low", "medium", "high"] = "medium"
 
-    @field_validator("gemini_api_key", "freemodel_api_key")
+    @field_validator("gemini_api_key", "freemodel_api_key", "groq_api_key")
     @classmethod
     def validate_api_key(cls, value):
         if value is not None and any(ord(character) < 33 or ord(character) > 126 for character in value.strip()):
             raise ValueError("API keys must be printable characters without spaces or line breaks.")
         return value.strip() if value is not None else None
 
-    @field_validator("gemini_model", "freemodel_model")
+    @field_validator("gemini_model", "freemodel_model", "groq_model")
     @classmethod
     def validate_model_name(cls, value):
         value = value.strip()
@@ -69,7 +73,7 @@ class LocalSettingsInput(BaseModel):
 
 
 class ModelCatalogInput(BaseModel):
-    provider: Literal["gemini", "freemodel"]
+    provider: Literal["gemini", "freemodel", "groq"]
     api_key: str | None = Field(default=None, max_length=4096)
 
     @field_validator("api_key")
@@ -81,7 +85,7 @@ class ModelCatalogInput(BaseModel):
 
 
 class ProviderTestInput(BaseModel):
-    provider: Literal["gemini", "freemodel"]
+    provider: Literal["gemini", "freemodel", "groq"]
     api_key: str | None = Field(default=None, max_length=4096)
     model: str = Field(min_length=1, max_length=160)
     reasoning_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
@@ -127,11 +131,15 @@ def save_local_settings(data: LocalSettingsInput, request: Request):
         raise HTTPException(status_code=400, detail="Choose either a Gemini key or remove the saved key.")
     if data.clear_freemodel and data.freemodel_api_key and data.freemodel_api_key.strip():
         raise HTTPException(status_code=400, detail="Choose either a FreeModel key or remove the saved key.")
+    if data.clear_groq and data.groq_api_key and data.groq_api_key.strip():
+        raise HTTPException(status_code=400, detail="Choose either a Groq key or remove the saved key.")
     values = {
         "provider": data.provider,
         "gemini_model": data.gemini_model,
         "freemodel_model": data.freemodel_model,
         "freemodel_reasoning_effort": data.freemodel_reasoning_effort,
+        "groq_model": data.groq_model,
+        "groq_reasoning_effort": data.groq_reasoning_effort,
     }
     if data.clear_gemini:
         values["gemini_api_key"] = ""
@@ -141,6 +149,10 @@ def save_local_settings(data: LocalSettingsInput, request: Request):
         values["freemodel_api_key"] = ""
     elif data.freemodel_api_key and data.freemodel_api_key.strip():
         values["freemodel_api_key"] = data.freemodel_api_key.strip()
+    if data.clear_groq:
+        values["groq_api_key"] = ""
+    elif data.groq_api_key and data.groq_api_key.strip():
+        values["groq_api_key"] = data.groq_api_key.strip()
     local_settings.save(values)
     return {"status": "saved", **local_settings.public_status()}
 
@@ -149,7 +161,11 @@ def save_local_settings(data: LocalSettingsInput, request: Request):
 def list_provider_models(data: ModelCatalogInput, request: Request):
     _require_local_origin(request)
     key_source = "entered in settings" if data.api_key else local_settings.key_source(data.provider)
-    env_name = config.FREEMODEL_API_KEY if data.provider == "freemodel" else config.GEMINI_API_KEY
+    env_name = {
+        "freemodel": config.FREEMODEL_API_KEY,
+        "gemini": config.GEMINI_API_KEY,
+        "groq": config.GROQ_API_KEY,
+    }[data.provider]
     api_key = (data.api_key or os.getenv(env_name, "")).strip()
     if data.provider == "gemini" and not api_key:
         api_key = os.getenv(config.GEMINI_API_SECRET, "").strip()
@@ -163,6 +179,9 @@ def list_provider_models(data: ModelCatalogInput, request: Request):
 
     if data.provider == "freemodel":
         url = f"{config.FREEMODEL_BASE_URL}/models"
+        headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    elif data.provider == "groq":
+        url = "https://api.groq.com/openai/v1/models"
         headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
     else:
         url = "https://generativelanguage.googleapis.com/v1beta/models?" + urlencode({"pageSize": 1000})
@@ -183,7 +202,7 @@ def list_provider_models(data: ModelCatalogInput, request: Request):
 
     if not isinstance(payload, dict):
         raise HTTPException(status_code=502, detail="The provider returned an unreadable model list.")
-    entries = (payload.get("data", []) if data.provider == "freemodel" else payload.get("models", [])) or []
+    entries = (payload.get("models", []) if data.provider == "gemini" else payload.get("data", [])) or []
     if not isinstance(entries, list):
         raise HTTPException(status_code=502, detail="The provider returned an unreadable model list.")
     models = []
@@ -192,20 +211,27 @@ def list_provider_models(data: ModelCatalogInput, request: Request):
             continue
         if data.provider == "freemodel" and item.get("type") not in (None, "chat"):
             continue
-        if data.provider == "gemini":
-            methods = item.get("supportedGenerationMethods") or []
-            if methods and "generateContent" not in methods:
+        if data.provider == "groq":
+            model_type = str(item.get("active", True)).lower()
+            if model_type == "false":
                 continue
         model_id = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
         if not model_id:
             continue
         lowered_id = model_id.lower()
         if data.provider == "gemini":
+            methods = item.get("supportedGenerationMethods") or []
+            if methods and "generateContent" not in methods:
+                continue
             if not lowered_id.startswith("gemini-") or any(
                 term in lowered_id
                 for term in ("image", "-tts", "transcrib", "live", "robotics", "computer-use", "deep-research", "lyria", "nano-banana", "genie")
             ):
                 continue
+        elif data.provider == "groq" and any(
+            term in lowered_id for term in ("whisper", "tts", "transcription", "speech-to-text", "playai")
+        ):
+            continue
         label = str(item.get("displayName") or item.get("name") or item.get("id") or model_id).removeprefix("models/").strip()
         models.append({"id": model_id, "label": label})
 
@@ -222,7 +248,11 @@ def list_provider_models(data: ModelCatalogInput, request: Request):
 def test_provider_connection(data: ProviderTestInput, request: Request):
     _require_local_origin(request)
     key_source = "entered in settings" if data.api_key else local_settings.key_source(data.provider)
-    env_name = config.FREEMODEL_API_KEY if data.provider == "freemodel" else config.GEMINI_API_KEY
+    env_name = {
+        "freemodel": config.FREEMODEL_API_KEY,
+        "gemini": config.GEMINI_API_KEY,
+        "groq": config.GROQ_API_KEY,
+    }[data.provider]
     api_key = (data.api_key or os.getenv(env_name, "")).strip()
     if data.provider == "gemini" and not api_key:
         api_key = os.getenv(config.GEMINI_API_SECRET, "").strip()
@@ -274,6 +304,51 @@ def test_provider_connection(data: ProviderTestInput, request: Request):
                 ) from None
             detail = str(exc).replace(api_key, "[redacted]").strip()[:300]
             raise HTTPException(status_code=400, detail=detail or "Gemini connection test failed.") from None
+
+    if data.provider == "groq":
+        try:
+            from groq import Groq
+
+            client = Groq(api_key=api_key, timeout=25.0)
+            request_options = {
+                "model": data.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 1,
+                "top_p": 1,
+                "max_completion_tokens": 256,
+                "stream": True,
+                "stop": None,
+            }
+            if data.model.lower().startswith("openai/gpt-oss-"):
+                request_options["reasoning_effort"] = (
+                    data.reasoning_effort if data.reasoning_effort != "minimal" else config.GROQ_REASONING_EFFORT
+                )
+            response = client.chat.completions.create(**request_options)
+            response_text = "".join(
+                chunk.choices[0].delta.content or ""
+                for chunk in response
+                if getattr(chunk, "choices", None)
+            )
+            if not response_text.strip():
+                return {
+                    "connected": True,
+                    "warning": True,
+                    "credential_source": key_source,
+                    "message": f"Groq accepted the request for {data.model} using the key {key_source}, but returned no visible text.",
+                }
+            return {
+                "connected": True,
+                "credential_source": key_source,
+                "message": f"Connected to Groq with {data.model} using the key {key_source}.",
+            }
+        except Exception as exc:
+            if "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower():
+                raise HTTPException(
+                    status_code=504,
+                    detail="Groq did not respond within 25 seconds. Retry or choose another model.",
+                ) from None
+            detail = str(exc).replace(api_key, "[redacted]").strip()[:300]
+            raise HTTPException(status_code=400, detail=detail or "Groq connection test failed.") from None
 
     body_data = {
         "model": data.model,

@@ -8,21 +8,23 @@ import urllib.request
 
 from . import config
 
-_groq_client = None
+_groq_clients: dict[str, object] = {}
 _gemini_clients: dict[str, object] = {}
 
 _client_lock = threading.Lock()
 
 
-def _get_groq_client():
-    global _groq_client
-    if _groq_client is None:
+def _get_groq_client(api_key: str | None = None):
+    api_key = (api_key or os.getenv(config.GROQ_API_KEY, "")).strip()
+    if not api_key:
+        raise RuntimeError("No GROQ_API_KEY set")
+    if api_key not in _groq_clients:
         with _client_lock:
-            if _groq_client is None:
+            if api_key not in _groq_clients:
                 from groq import Groq
 
-                _groq_client = Groq(api_key=os.getenv(config.GROQ_API_KEY))
-    return _groq_client
+                _groq_clients[api_key] = Groq(api_key=api_key)
+    return _groq_clients[api_key]
 
 
 def get_client():
@@ -218,21 +220,51 @@ def _ask_gemini_with_key(
     raise RuntimeError("No Gemini key/model available")
 
 
-def _ask_groq(prompt: str, system_prompt: str, temperature: float) -> str:
+def _ask_groq(
+    prompt: str,
+    system_prompt: str,
+    temperature: float,
+    *,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    max_completion_tokens: int | None = None,
+) -> str:
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
+    model = model or config.GROQ_MODEL
+    request = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "top_p": 1,
+        "max_completion_tokens": min(
+            max_completion_tokens or config.GROQ_MAX_COMPLETION_TOKENS,
+            config.GROQ_MAX_COMPLETION_TOKENS,
+        ),
+        "stream": True,
+        "stop": None,
+    }
+    if model.lower().startswith("openai/gpt-oss-"):
+        request["reasoning_effort"] = reasoning_effort or config.GROQ_REASONING_EFFORT
 
     last_err = None
     for attempt in range(3):
         try:
-            response = _get_groq_client().chat.completions.create(
-                model=config.LLM_MODEL,
-                messages=messages,
-                temperature=temperature,
-            )
-            return response.choices[0].message.content.strip()
+            response = _get_groq_client().chat.completions.create(**request)
+            content = []
+            for chunk in response:
+                if not getattr(chunk, "choices", None):
+                    continue
+                delta = getattr(chunk.choices[0], "delta", None)
+                text = getattr(delta, "content", None) if delta else None
+                if text:
+                    content.append(text)
+            result = "".join(content).strip()
+            if not result:
+                raise RuntimeError("Groq returned an empty response.")
+            return result
         except Exception as e:
             last_err = e
             msg = str(e)
@@ -339,7 +371,7 @@ def ask(prompt: str, system_prompt: str = None, temperature: float = 0.4, *,
                 raise
             if _groq_available():
                 try:
-                    return _ask_groq(prompt, system_prompt, temperature)
+                    return _ask_groq(prompt, system_prompt, temperature, model=config.LLM_MODEL)
                 except Exception as groq_err:
                     raise RuntimeError(
                         f"Gemini API unavailable and Groq fallback failed: {groq_err}"
@@ -347,4 +379,7 @@ def ask(prompt: str, system_prompt: str = None, temperature: float = 0.4, *,
             raise RuntimeError(
                 "Gemini API unavailable and no GROQ_API_KEY is set for automatic fallback."
             ) from e
-    return _ask_groq(prompt, system_prompt, temperature)
+    return _ask_groq(
+        prompt, system_prompt, config.GROQ_TEMPERATURE,
+        max_completion_tokens=max_output_tokens,
+    )
