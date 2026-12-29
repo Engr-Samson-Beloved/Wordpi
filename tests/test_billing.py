@@ -1,7 +1,9 @@
 import os
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from ghostwriter import billing, llm, usage
@@ -55,6 +57,30 @@ class BillingTests(unittest.TestCase):
         self.assertNotIn("model", status)
         self.assertNotIn("plan_units_per_pi", status)
         self.assertNotIn("units_per_pack", status)
+
+    def test_korapay_requests_identify_wordpi_to_avoid_edge_filter(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"status":true}'
+
+        with patch.object(billing, "urlopen", return_value=Response()) as open_request:
+            billing._korapay_request("/diagnostic")
+        request = open_request.call_args.args[0]
+        self.assertEqual(request.get_header("User-agent"), "WordPI/1.0")
+
+    def test_korapay_edge_filter_error_is_actionable(self):
+        blocked = HTTPError(
+            "https://api.korapay.com", 403, "Forbidden", {}, BytesIO(b"error code: 1010")
+        )
+        with patch.object(billing, "urlopen", side_effect=blocked):
+            with self.assertRaisesRegex(RuntimeError, r"HTTP 403, edge 1010"):
+                billing._korapay_request("/diagnostic")
 
     def test_request_reservation_settles_to_actual_usage(self):
         user_id = "a" * 48

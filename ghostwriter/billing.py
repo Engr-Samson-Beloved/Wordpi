@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import time
@@ -247,14 +248,41 @@ def _korapay_request(path, *, payload=None, method="GET"):
     request = Request(
         "https://api.korapay.com/merchant/api/v1" + path,
         data=body,
-        headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+        headers={
+            "Authorization": "Bearer " + secret,
+            "Content-Type": "application/json",
+            "User-Agent": "WordPI/1.0",
+        },
         method=method,
     )
     try:
         with urlopen(request, timeout=25) as response:
             return json.loads(response.read().decode("utf8"))
     except HTTPError as exc:
-        raise RuntimeError("Korapay could not complete this request. Check the payment configuration and try again.") from exc
+        try:
+            response_body = exc.read(2048).decode("utf8", "replace")
+        except Exception:
+            response_body = ""
+        provider_code = ""
+        provider_message = ""
+        try:
+            error_data = json.loads(response_body)
+        except (json.JSONDecodeError, TypeError):
+            error_data = None
+        if isinstance(error_data, dict):
+            provider_code = str(error_data.get("code", ""))[:80]
+            provider_message = str(error_data.get("message", ""))[:200]
+        else:
+            edge_code = re.search(r"\berror code:\s*(\d+)\b", response_body, re.IGNORECASE)
+            if edge_code:
+                provider_code = "edge " + edge_code.group(1)
+        details = f" (HTTP {exc.code}"
+        if provider_code:
+            details += f", {provider_code}"
+        details += ")"
+        if provider_message:
+            details += f": {provider_message}"
+        raise RuntimeError("Korapay rejected this request" + details + ".") from exc
     except (URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError("Could not reach Korapay. Please retry in a moment.") from exc
 

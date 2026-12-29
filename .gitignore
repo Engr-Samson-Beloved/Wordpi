@@ -19,5 +19,7 @@ data/vector_db/
 data/example_report/
 data/input/
 data/review_memory.sqlite3*
+data/billing.sqlite3*
+data/billing_session.secret
 data/token_usage.jsonl
 data/local_settings.json

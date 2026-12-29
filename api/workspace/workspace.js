@@ -1722,7 +1722,9 @@
 
     const updatePreview = () => {
       const amountNgn = Number(amount.value) || 0;
-      const creditsPi = status.ngn_per_pi > 0 ? amountNgn / status.ngn_per_pi : 0;
+      const creditsPi = status.ngn_per_pi > 0
+        ? Math.floor(Math.max(0, amountNgn / status.ngn_per_pi) * 1000) / 1000
+        : 0;
       preview.textContent = 'Estimated credit · ' + pi(creditsPi) + ' · ' + ngn(amountNgn);
     };
     amount.addEventListener('input', updatePreview);
