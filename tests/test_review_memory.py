@@ -52,6 +52,24 @@ class ReviewMemoryTests(unittest.TestCase):
         self.assertEqual(review_memory.approve_feedback([feedback_id], "document", 0, draft), 0)
         self.assertEqual(review_memory.get_feedback(feedback_id)["status"], "recorded")
 
+    def test_feedback_examples_are_scoped_to_wallet_user(self):
+        draft = "The study offers a valuable discussion."
+        start = draft.index("valuable")
+        first = review_memory.record_feedback(
+            "doc-a", 0, draft, draft, start, start + len("valuable"), "Avoid this vague adjective", "", user_id="user-a",
+        )
+        second = review_memory.record_feedback(
+            "doc-b", 0, draft, draft, start, start + len("valuable"), "Use a concrete description", "", user_id="user-b",
+        )
+        self.assertIsNone(review_memory.get_feedback(first, user_id="user-b"))
+        guide = review_memory.style.load_prompt()
+        first_examples = review_memory.augment_prompt(guide, draft, user_id="user-a")
+        second_examples = review_memory.augment_prompt(guide, draft, user_id="user-b")
+        self.assertIn("Avoid this vague adjective", first_examples)
+        self.assertNotIn("Use a concrete description", first_examples)
+        self.assertIn("Use a concrete description", second_examples)
+        self.assertNotIn("Avoid this vague adjective", second_examples)
+
 
 if __name__ == "__main__":
     unittest.main()

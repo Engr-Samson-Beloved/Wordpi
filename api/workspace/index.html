@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f6f8f5">
-  <title>GhostWriter · Review workspace</title>
-  <link rel="stylesheet" href="/workspace/workspace.css?v=20261227-settings5">
+  <title>WordPI · Review workspace</title>
+  <link rel="stylesheet" href="/workspace/workspace.css?v=20261230-inline-nav1">
   <script defer src="/workspace/vendor/jszip.min.js"></script>
   <script defer src="/workspace/vendor/docx-preview.min.js"></script>
-  <script defer src="/workspace/workspace.js?v=20261227-settings9"></script>
+  <script defer src="/workspace/workspace.js?v=20261230-inline-nav1"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -34,10 +34,10 @@
     <aside class="sidebar">
       <div class="brand">
         <span class="brand-mark"><svg><use href="#i-mark"/></svg></span>
-        <span><strong>GhostWriter</strong><small>Document studio</small></span>
+        <span><strong>WordPI</strong><small>Document studio</small></span>
       </div>
       <nav class="main-nav" aria-label="Workspace navigation">
-        <button class="nav-link active" aria-current="page"><svg><use href="#i-review"/></svg>Review workspace</button>
+        <button class="nav-link active" id="review-button" aria-current="page"><svg><use href="#i-review"/></svg>Review workspace</button>
         <button class="nav-link" id="documents-button"><svg><use href="#i-folder"/></svg>Documents</button>
         <button class="nav-link" id="guide-button"><svg><use href="#i-guide"/></svg>Workflow guide</button>
         <button type="button" class="nav-link" id="settings-button"><svg><use href="#i-guide"/></svg>API settings</button>
@@ -54,14 +54,15 @@
 
     <main class="main-area">
       <header class="topbar">
-        <div class="breadcrumbs"><span>Workspace</span><svg><use href="#i-chevron"/></svg><strong>Review</strong></div>
+        <div class="breadcrumbs"><span>Workspace</span><svg><use href="#i-chevron"/></svg><strong id="view-label">Review</strong></div>
         <div class="top-actions">
+          <button class="button secondary" id="wallet-button" title="Prepaid WordPI rewrite wallet">Wallet · checking</button>
           <button class="button secondary" id="copy-document-button"><svg><use href="#i-copy"/></svg>Copy document</button>
           <button class="button primary" id="upload-button"><svg><use href="#i-upload"/></svg>Upload document</button>
         </div>
         <input id="file-input" type="file" accept=".docx,.pdf,.txt" hidden>
       </header>
-      <div class="content">
+      <div class="content" id="review-page">
         <section class="document-heading">
           <div class="eyebrow"><span class="eyebrow-line"></span>Document review</div>
           <h1 id="document-title">Loading document</h1>
@@ -90,6 +91,7 @@
             <article class="pane output-pane">
               <div class="pane-header"><span class="pane-icon accent"><svg><use href="#i-spark"/></svg></span><span><h3>AI rewrite</h3><small>Editable result</small></span><span class="word-count" id="output-count"></span><button class="icon-button copy-button" id="copy-output-button" title="Copy current rewrite" aria-label="Copy current rewrite" disabled><svg><use href="#i-copy"/></svg></button></div>
               <div class="rewrite-error" id="rewrite-error" role="alert" hidden></div>
+              <div class="generation-meter" id="generation-meter" role="status" aria-live="polite" hidden></div>
               <label class="examples-option"><input type="checkbox" id="use-examples"> Include approved examples and saved feedback <small>Optional · sends extra context</small></label>
               <small class="send-note">Rewrite passage sends the selection, the voice guide and up to 200 nearby characters on each side. Rewrite section sends the whole section.</small>
               <div class="passage-focus" id="passage-focus" hidden>
@@ -158,11 +160,19 @@
             </div>
           </div>
           <div class="workspace-footer">
-            <div class="footer-note"><svg><use href="#i-check"/></svg><span id="save-state">Changes are saved in this browser</span><button class="usage-button" id="usage-button" hidden title="Refresh locally recorded FreeModel usage"></button></div>
+            <div class="footer-note"><svg><use href="#i-check"/></svg><span id="save-state">Changes are saved in this browser</span><button class="usage-button" id="usage-button" hidden title="Refresh WordPI usage"></button></div>
             <button class="button secondary" id="export-button" disabled><svg><use href="#i-download"/></svg>Export approved text</button>
           </div>
         </section>
       </div>
+      <section class="content page-view" id="page-view" aria-live="polite" hidden>
+        <header class="page-view-heading">
+          <div class="eyebrow"><span class="eyebrow-line"></span>Workspace</div>
+          <h1 id="page-view-title"></h1>
+          <p class="intro" id="page-view-intro"></p>
+        </header>
+        <div id="page-view-content" class="page-view-content"></div>
+      </section>
     </main>
   </div>
 

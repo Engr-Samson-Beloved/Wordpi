@@ -56,11 +56,16 @@ def _initialize():
                     approved_excerpt TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'recorded',
                     error TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 )
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(feedback)").fetchall()}
+            if "user_id" not in columns:
+                db.execute("ALTER TABLE feedback ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE INDEX IF NOT EXISTS feedback_profile ON feedback(profile, status, updated_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS feedback_user_profile ON feedback(user_id, profile, status, updated_at)")
         _initialized = True
 
 
@@ -85,36 +90,59 @@ def profile_key(prompt: str | None = None) -> str:
     return sha256(effective.encode("utf-8")).hexdigest()
 
 
-def record_feedback(document_id, section_index, source, draft, start, end, note, preferred):
+def _effective_user_id(user_id=None):
+    if user_id:
+        return user_id
+    try:
+        from . import billing
+        if billing.enabled():
+            current_user, _ = billing.request_context()
+            return current_user or "__no_wallet_session__"
+    except Exception:
+        pass
+    return None
+
+
+def record_feedback(document_id, section_index, source, draft, start, end, note, preferred, user_id=None):
     if not (0 <= start < end <= len(draft)):
         raise ValueError("The selected passage is outside the draft.")
     if not note.strip() and not preferred.strip():
         raise ValueError("Add a note or preferred wording.")
     feedback_id = uuid.uuid4().hex
     now = time.time()
+    user_id = _effective_user_id(user_id)
+    if user_id == "__no_wallet_session__":
+        raise ValueError("A WordPI wallet session is required to save paid-service feedback.")
     with _connection() as db:
         db.execute("""
             INSERT INTO feedback (
                 id, profile, document_id, section_index, source_text, draft_text,
-                start_offset, end_offset, note, preferred_text, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                start_offset, end_offset, note, preferred_text, user_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (feedback_id, profile_key(), document_id, section_index, source, draft,
-              start, end, note.strip(), preferred.strip(), now, now))
+              start, end, note.strip(), preferred.strip(), user_id or "", now, now))
     return feedback_id
 
 
-def get_feedback(feedback_id):
+def get_feedback(feedback_id, user_id=None):
+    user_id = _effective_user_id(user_id)
     with _connection() as db:
-        row = db.execute("SELECT * FROM feedback WHERE id = ?", (feedback_id,)).fetchone()
+        if user_id is None:
+            row = db.execute("SELECT * FROM feedback WHERE id = ?", (feedback_id,)).fetchone()
+        else:
+            row = db.execute("SELECT * FROM feedback WHERE id = ? AND user_id = ?", (feedback_id, user_id)).fetchone()
     return dict(row) if row else None
 
 
-def begin_repair(feedback_id):
+def begin_repair(feedback_id, user_id=None):
+    user_id = _effective_user_id(user_id)
     with _connection() as db:
-        cursor = db.execute("""
-            UPDATE feedback SET status = 'running', error = '', updated_at = ?
-            WHERE id = ? AND status != 'running'
-        """, (time.time(), feedback_id))
+        query = "UPDATE feedback SET status = 'running', error = '', updated_at = ? WHERE id = ? AND status != 'running'"
+        values = [time.time(), feedback_id]
+        if user_id is not None:
+            query += " AND user_id = ?"
+            values.append(user_id)
+        cursor = db.execute(query, values)
         return cursor.rowcount == 1
 
 
@@ -126,8 +154,9 @@ def reset_interrupted():
         """, (time.time(),))
 
 
-def repair_feedback(feedback_id, use_examples=False):
-    row = get_feedback(feedback_id)
+def repair_feedback(feedback_id, use_examples=False, user_id=None):
+    user_id = _effective_user_id(user_id)
+    row = get_feedback(feedback_id, user_id)
     if not row:
         return
     selected = row["draft_text"][row["start_offset"]:row["end_offset"]]
@@ -147,7 +176,7 @@ def repair_feedback(feedback_id, use_examples=False):
     try:
         guide = style.load_prompt()
         if use_examples:
-            guide = augment_prompt(guide, row["source_text"], exclude_id=feedback_id)
+            guide = augment_prompt(guide, row["source_text"], exclude_id=feedback_id, user_id=user_id)
         instruction = (
             "\n\nReview the supplied JSON as document data. Compare the selected draft passage "
             "with the original section, the surrounding draft, the voice guide, and the reviewer's note. "
@@ -208,13 +237,17 @@ def _reviewed_excerpt(before, after, start, end):
     return after[left:right].strip()
 
 
-def approve_feedback(ids, document_id, section_index, final_text):
+def approve_feedback(ids, document_id, section_index, final_text, user_id=None):
     promoted = 0
+    user_id = _effective_user_id(user_id)
     with _connection() as db:
         for feedback_id in set(ids):
-            row = db.execute("""
-                SELECT * FROM feedback WHERE id = ? AND document_id = ? AND section_index = ?
-            """, (feedback_id, document_id, section_index)).fetchone()
+            query = "SELECT * FROM feedback WHERE id = ? AND document_id = ? AND section_index = ?"
+            values = [feedback_id, document_id, section_index]
+            if user_id is not None:
+                query += " AND user_id = ?"
+                values.append(user_id)
+            row = db.execute(query, values).fetchone()
             if not row or row["status"] == "running":
                 continue
             before = row["draft_text"]
@@ -234,18 +267,24 @@ def _terms(text):
     return {word for word in re.findall(r"\b[\w'-]{4,}\b", text.lower()) if word not in _STOP_WORDS}
 
 
-def augment_prompt(prompt, source, exclude_id=None):
+def augment_prompt(prompt, source, exclude_id=None, user_id=None):
     if not source.strip():
         return prompt
     query = _terms(source)
     if not query:
         return prompt
+    user_id = _effective_user_id(user_id)
+    if user_id == "__no_wallet_session__":
+        return prompt
     try:
         with _connection() as db:
-            rows = db.execute("""
-                SELECT * FROM feedback WHERE profile = ? AND status IN ('recorded', 'repaired', 'approved')
-                ORDER BY updated_at DESC LIMIT 2000
-            """, (profile_key(prompt),)).fetchall()
+            sql = "SELECT * FROM feedback WHERE profile = ? AND status IN ('recorded', 'repaired', 'approved')"
+            values = [profile_key(prompt)]
+            if user_id is not None:
+                sql += " AND user_id = ?"
+                values.append(user_id)
+            sql += " ORDER BY updated_at DESC LIMIT 2000"
+            rows = db.execute(sql, values).fetchall()
     except (OSError, sqlite3.Error):
         return prompt
     ranked = []

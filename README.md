@@ -143,6 +143,26 @@ Records in `data/token_usage.jsonl` contain request metadata and token counts, w
 
 Use **API settings** in the local workspace to save Gemini and FreeModel keys and choose the active provider. Key values are kept in the owner-readable `data/local_settings.json` file and are never sent back to the browser after saving. Approved examples and saved feedback are opt-in for each rewrite.
 
+## Optional prepaid Naira wallet
+
+The workspace includes a wallet screen, section-level usage meter, Korapay checkout, and server-side wallet ledger. Wallet checkout stays off by default, so the local BYOK workflow continues unchanged. To enable a deployed shared-key service, set these server environment values
+
+```env
+WORDPI_BILLING_ENABLED=true
+KORAPAY_SECRET_KEY=your_korapay_secret_key
+WORDPI_FREEMODEL_API_KEY=your_server_owned_freemodel_key
+WORDPI_PUBLIC_URL=https://your-wordpi-domain.example
+WORDPI_USD_NGN_RATE=1397.46
+WORDPI_BILLING_MODEL=gemini-3.8-flash
+WORDPI_SESSION_SECRET=use-a-long-random-secret
+```
+
+The server must use HTTPS in a public deployment. The dedicated `WORDPI_FREEMODEL_API_KEY` is used for prepaid calls and is never returned to the browser. Customer top-ups are credited only after server-side Korapay transaction verification. The signed webhook is configured as `https://your-wordpi-domain.example/billing/korapay/webhook`. Minimum top-up is ₦1,000. Credits follow the selected WordPI price of $11 per 30 million FreeModel plan units. Korapay's merchant-borne transaction fees reduce WordPI's proceeds and do not increase the user's credited amount.
+
+The live meter distinguishes raw provider-reported tokens from model-weighted plan units. WordPI displays PI, with 1 PI equal to 1,000 weighted plan units. The section meter works in local mode even when Korapay is off, without deducting a balance. If FreeModel omits token usage for a successful response, WordPI uses an explicitly marked text-length estimate. The active paid model is restricted to `WORDPI_BILLING_MODEL` because plan-token weights vary by model. API-key settings and model tests are disabled while prepaid service mode is active so customers cannot change the shared provider or run unmetered test calls.
+
+This initial wallet identifies a customer with a signed browser cookie. It does not yet include sign-in, email verification, or account recovery. A customer who clears browser cookies can lose access to the associated balance, so add a proper account and recovery flow before accepting public customer funds. Wallet records live in `data/billing.sqlite3`; keep that file and the session secret backed up together.
+
 ## Project layout
 
 ```

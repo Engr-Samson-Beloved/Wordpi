@@ -278,7 +278,13 @@ def _ask_groq(
 
 
 def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_output_tokens=None):
-    api_key = os.getenv(config.FREEMODEL_API_KEY, "").strip()
+    from . import billing
+
+    user_id, _ = billing.request_context()
+    if billing.enabled() and user_id:
+        api_key = billing.shared_freemodel_key()
+    else:
+        api_key = os.getenv(config.FREEMODEL_API_KEY, "").strip()
     if not api_key:
         raise RuntimeError("No FREEMODEL_API_KEY set")
 
@@ -314,7 +320,7 @@ def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_
 
 
 def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_output_tokens=None):
-    from . import usage
+    from . import billing, usage
 
     input_chars = len(prompt) + len(system_prompt or "")
     if input_chars > config.FREEMODEL_INPUT_CHAR_LIMIT:
@@ -324,11 +330,25 @@ def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_o
         )
     max_output_tokens = min(max_output_tokens or config.FREEMODEL_OUTPUT_LIMIT,
                             config.FREEMODEL_OUTPUT_LIMIT)
+    user_id, job_id = billing.request_context()
+    reservation_id = None
+    if billing.enabled():
+        if not user_id:
+            raise RuntimeError("A WordPI wallet session is required for server-funded generation.")
+        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(config.FREEMODEL_MODEL):
+            raise RuntimeError(
+                "Prepaid wallet generation is available only with the configured FreeModel Gemini model."
+            )
+        reservation_id = billing.reserve_request(
+            user_id, job_id, config.FREEMODEL_MODEL, input_chars, max_output_tokens
+        )
     start = time.monotonic()
     output = ""
     reported = None
     finish_reason = None
     status = "error"
+    chargeable_response = False
+    wallet_charged_units = None
     try:
         payload = _request_freemodel(prompt, system_prompt, temperature, max_output_tokens)
         reported = payload.get("usage")
@@ -339,6 +359,7 @@ def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_o
             raise RuntimeError("FreeModel returned an unexpected chat-completion response") from e
         finish_reason = choice.get("finish_reason")
         output = content if isinstance(content, str) else ""
+        chargeable_response = bool(output.strip())
         if str(finish_reason or "").lower() in ("length", "max_tokens"):
             raise RuntimeError(
                 "FreeModel reached its output limit. The incomplete draft was discarded. "
@@ -350,11 +371,27 @@ def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_o
         status = "ok"
         return output
     finally:
+        billable_plan_units = (
+            billing.calculate_plan_units(config.FREEMODEL_MODEL, reported) if chargeable_response else None
+        )
+        if billable_plan_units is None and chargeable_response:
+            billable_plan_units = billing.estimate_plan_units(
+                config.FREEMODEL_MODEL, input_chars, len(output)
+            )
+        if reservation_id:
+            wallet_charged_units = billing.settle_request(
+                reservation_id, reported if chargeable_response else None,
+                response_received=chargeable_response,
+                estimated_units=billable_plan_units,
+            )
         usage.record(
             model=config.FREEMODEL_MODEL, purpose=purpose, elapsed=time.monotonic() - start,
             input_chars=input_chars, output_chars=len(output),
             provider_usage=reported, status=status, finish_reason=finish_reason,
             output_limit=max_output_tokens, system_chars=len(system_prompt or ""), prompt_chars=len(prompt),
+            job_id=job_id, billable_plan_units=billable_plan_units,
+            wallet_charged_units=wallet_charged_units,
+            output_words=len(output.split()) if chargeable_response else 0,
         )
 
 

@@ -14,16 +14,16 @@ from urllib.request import Request as URLRequest, urlopen
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 import ghostwriter
-from ghostwriter import config, local_settings, review_memory, usage
+from ghostwriter import billing, config, local_settings, review_memory, usage
 from .review import router as review_router
 
 app = FastAPI(
-    title="GhostWriter API",
+    title="WordPI API",
     version="1.1.0",
     openapi_tags=[
         {
@@ -106,10 +106,116 @@ class ProviderTestInput(BaseModel):
         return value
 
 
+class WalletTopupInput(BaseModel):
+    amount_ngn: int = Field(ge=1000, le=2_000_000)
+    email: str = Field(min_length=3, max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value):
+        value = value.strip()
+        if "@" not in value or value.startswith("@") or value.endswith("@"):
+            raise ValueError("Enter a valid email address for the payment receipt.")
+        return value
+
+
 def _require_local_origin(request: Request):
     origin = request.headers.get("origin")
     if origin and urlsplit(origin).netloc != request.url.netloc:
         raise HTTPException(status_code=403, detail="Local settings are available only to this workspace.")
+
+
+def _require_same_origin(request: Request):
+    origin = request.headers.get("origin")
+    if not origin:
+        referer = request.headers.get("referer")
+        origin = f"{urlsplit(referer).scheme}://{urlsplit(referer).netloc}" if referer else ""
+    if not origin or urlsplit(origin).netloc != request.url.netloc:
+        raise HTTPException(status_code=403, detail="This request must come from the WordPI workspace.")
+
+
+@app.get("/billing/status")
+def billing_status(request: Request, response: Response):
+    info = billing.public_status()
+    if info["enabled"]:
+        user_id, created = billing.session_user(request, create=True)
+        if created:
+            billing.set_session_cookie(response, user_id, request)
+        wallet_state = billing.wallet(user_id)
+        info["wallet"] = {
+            "balance_pi": wallet_state["balance_pi"],
+            "balance_ngn": wallet_state["balance_ngn"],
+        }
+        info["recent"] = [
+            {
+                "kind": item["kind"],
+                "delta_pi": (1 if item["delta_units"] >= 0 else -1) * float(
+                    billing.pi_for_plan_units(abs(item["delta_units"]))
+                ),
+                "delta_ngn": (1 if item["delta_units"] >= 0 else -1) * float(
+                    billing.price_per_plan_unit() * abs(item["delta_units"])
+                ),
+                "created_at": item["created_at"],
+            }
+            for item in billing.recent_ledger(user_id, 12)
+        ]
+    else:
+        info["wallet"] = {"balance_pi": 0, "balance_ngn": 0}
+        info["recent"] = []
+    return info
+
+
+@app.post("/billing/topup")
+def billing_topup(data: WalletTopupInput, request: Request, response: Response):
+    _require_same_origin(request)
+    if not billing.enabled():
+        raise HTTPException(status_code=503, detail=billing.public_status()["message"])
+    user_id, created = billing.session_user(request, create=True)
+    public_url = os.getenv("WORDPI_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    try:
+        result = billing.initialize_payment(
+            user_id, data.amount_ngn, data.email,
+            public_url + "/billing/callback",
+            public_url + "/billing/korapay/webhook",
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    if created:
+        billing.set_session_cookie(response, user_id, request)
+    result["credits_pi"] = float(billing.pi_for_plan_units(billing.units_for_ngn(data.amount_ngn)))
+    return result
+
+
+@app.get("/billing/callback", include_in_schema=False)
+def billing_callback(reference: str = ""):
+    try:
+        billing.verify_and_credit(reference)
+        return RedirectResponse(url="/?payment=success", status_code=303)
+    except (ValueError, RuntimeError):
+        return RedirectResponse(url="/?payment=failed", status_code=303)
+
+
+@app.post("/billing/korapay/webhook", include_in_schema=False)
+async def korapay_webhook(request: Request):
+    raw_body = await request.body()
+    try:
+        event = json.loads(raw_body.decode("utf8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Korapay webhook body is not valid JSON.") from None
+    data = event.get("data") if isinstance(event, dict) else None
+    signature = request.headers.get("x-korapay-signature", "")
+    if not isinstance(data, dict) or not billing.verify_webhook(data, signature):
+        return {"received": False}
+    if event.get("event") == "charge.success":
+        try:
+            billing.verify_and_credit(str(data.get("reference", "")))
+        except RuntimeError:
+            raise HTTPException(status_code=503, detail="Korapay verification is temporarily unavailable.") from None
+        except ValueError:
+            return {"received": True, "credited": False}
+    return {"received": True}
 
 
 @app.on_event("startup")
@@ -127,6 +233,8 @@ def get_local_settings(request: Request):
 @app.put("/settings")
 def save_local_settings(data: LocalSettingsInput, request: Request):
     _require_local_origin(request)
+    if billing.enabled():
+        raise HTTPException(status_code=403, detail="Provider settings are managed by the WordPI service while wallet billing is enabled.")
     if data.clear_gemini and data.gemini_api_key and data.gemini_api_key.strip():
         raise HTTPException(status_code=400, detail="Choose either a Gemini key or remove the saved key.")
     if data.clear_freemodel and data.freemodel_api_key and data.freemodel_api_key.strip():
@@ -160,6 +268,8 @@ def save_local_settings(data: LocalSettingsInput, request: Request):
 @app.post("/settings/models")
 def list_provider_models(data: ModelCatalogInput, request: Request):
     _require_local_origin(request)
+    if billing.enabled():
+        raise HTTPException(status_code=403, detail="Model discovery is disabled while server-funded wallet billing is enabled.")
     key_source = "entered in settings" if data.api_key else local_settings.key_source(data.provider)
     env_name = {
         "freemodel": config.FREEMODEL_API_KEY,
@@ -247,6 +357,8 @@ def list_provider_models(data: ModelCatalogInput, request: Request):
 @app.post("/settings/test")
 def test_provider_connection(data: ProviderTestInput, request: Request):
     _require_local_origin(request)
+    if billing.enabled():
+        raise HTTPException(status_code=403, detail="Provider tests are disabled while server-funded wallet billing is enabled.")
     key_source = "entered in settings" if data.api_key else local_settings.key_source(data.provider)
     env_name = {
         "freemodel": config.FREEMODEL_API_KEY,
@@ -456,15 +568,18 @@ def _job_fingerprint(kind, content, prompt, filename=""):
     return digest.hexdigest()
 
 
-def _active_job(fingerprint):
+def _active_job(fingerprint, billing_user_id=None):
     return next((job for job in _jobs.values()
-                 if job.get("fingerprint") == fingerprint and job["status"] in ("pending", "running")), None)
+                 if job.get("fingerprint") == fingerprint
+                 and job.get("billing_user_id") == billing_user_id
+                 and job["status"] in ("pending", "running")), None)
 
 
 def _cleanup_jobs():
     now = time.time()
     for jid in [j for j, jb in list(_jobs.items()) if now - jb["created"] > _JOB_TTL]:
         _jobs.pop(jid, None)
+        usage.forget_job(jid)
 
 
 def _do_text_rewrite(draft: str, system_prompt: str, use_examples=False) -> str:
@@ -510,6 +625,8 @@ def _friendly_error(e: Exception) -> str:
     msg = str(e).strip()
     if not msg:
         return f"{type(e).__name__}"
+    if billing.enabled():
+        msg = re.sub(r"freemodel", "WordPI rewrite service", msg, flags=re.IGNORECASE)
     return f"{type(e).__name__}: {msg}"
 
 
@@ -529,7 +646,8 @@ async def _run_job(job_id: str):
         )
 
     try:
-        job["result"] = await _run_once()
+        with billing.job_context(job.get("billing_user_id"), job_id):
+            job["result"] = await _run_once()
         job["status"] = "done"
     except Exception as e:
         # Retrying the entire job can repeat every already-billed completion.
@@ -537,14 +655,42 @@ async def _run_job(job_id: str):
         job["error"] = _friendly_error(e)
 
 
+def _job_usage(job):
+    summary = usage.job_summary(job["id"])
+    paid = billing.enabled()
+    used_units = summary.get("wallet_charged_units", 0) if paid else summary.get("plan_units", 0)
+    used_pi = float(billing.pi_for_plan_units(used_units))
+    result = {
+        "enabled": paid,
+        "calls": summary.get("calls", 0),
+        "output_words": summary.get("output_words", 0),
+        "unreported_calls": summary.get("unreported_calls", 0),
+        "pi_used": used_pi,
+        "cost_estimated": not paid or bool(summary.get("unreported_calls")),
+        "charge_ngn": float(billing.ngn_per_pi() * billing.pi_for_plan_units(used_units)),
+    }
+    if paid and job.get("billing_user_id"):
+        wallet_state = billing.wallet(job["billing_user_id"])
+        result["wallet_balance_pi"] = wallet_state["balance_pi"]
+        result["wallet_balance_ngn"] = wallet_state["balance_ngn"]
+    return result
+
+
 @app.get("/usage/today")
 def usage_today():
     day = datetime.now(timezone.utc).date().isoformat()
     groups = usage.summarize(day)
+    paid = billing.enabled()
+    plan_units = sum(group.get("plan_units", 0) for group in groups.values())
+    charged_units = sum(group.get("wallet_charged_units", 0) for group in groups.values())
+    used_units = charged_units if paid else plan_units
     return {
-        "enabled": config.LLM_PROVIDER == "freemodel", "day": day, "groups": groups,
+        "tracked": bool(groups), "day": day,
+        "pi_used": float(billing.pi_for_plan_units(used_units)),
+        "ngn_value": float(billing.ngn_per_pi() * billing.pi_for_plan_units(used_units)),
+        "words_generated": sum(group.get("output_words", 0) for group in groups.values()),
+        "cost_estimated": not paid,
         "calls": sum(group["calls"] for group in groups.values()),
-        "reported_tokens": sum(group["reported_tokens"] for group in groups.values()),
         "unreported_calls": sum(group["unreported_calls"] for group in groups.values()),
     }
 
@@ -596,6 +742,7 @@ def health():
     },
 )
 async def rewrite(
+    request: Request,
     draft: str | None = Form(
         None,
         description="Document text to rewrite. Ignored if `file` is provided.",
@@ -614,6 +761,17 @@ async def rewrite(
 ):
     if not file and not draft:
         raise HTTPException(status_code=400, detail="Provide either 'draft' text or a 'file' upload")
+
+    billing_user_id = None
+    created_session = False
+    if billing.enabled():
+        _require_same_origin(request)
+        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(config.FREEMODEL_MODEL):
+            raise HTTPException(
+                status_code=503,
+                detail="Wallet rewrites use the configured FreeModel Gemini model. Select that model in the service configuration.",
+            )
+        billing_user_id, created_session = billing.session_user(request, create=True)
 
     system_prompt = ghostwriter.style.normalize_prompt(system_prompt_override or ghostwriter.style.load_prompt())
     if prompt_suffix.strip():
@@ -640,9 +798,12 @@ async def rewrite(
                 )
 
         fingerprint = _job_fingerprint("file", file_bytes, system_prompt + str(use_examples), filename)
-        existing = _active_job(fingerprint)
+        existing = _active_job(fingerprint, billing_user_id)
         if existing:
-            return JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
+            response = JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
+            if created_session:
+                billing.set_session_cookie(response, billing_user_id, request)
+            return response
         job = _new_job("file", filename=filename)
         job["file_bytes"] = file_bytes
         job["system_prompt"] = system_prompt
@@ -651,42 +812,73 @@ async def rewrite(
         if not draft.strip():
             raise HTTPException(status_code=400, detail="draft must not be empty")
         fingerprint = _job_fingerprint("text", draft, system_prompt + str(use_examples))
-        existing = _active_job(fingerprint)
+        existing = _active_job(fingerprint, billing_user_id)
         if existing:
-            return JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
+            response = JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
+            if created_session:
+                billing.set_session_cookie(response, billing_user_id, request)
+            return response
         job = _new_job("text")
         job["draft"] = draft
         job["system_prompt"] = system_prompt
 
     job["fingerprint"] = fingerprint
     job["use_examples"] = use_examples
+    job["billing_user_id"] = billing_user_id
     asyncio.create_task(_run_job(job["id"]))
-    return JSONResponse(status_code=202, content={"job_id": job["id"], "status": "running"})
+    response = JSONResponse(status_code=202, content={"job_id": job["id"], "status": "running"})
+    if created_session:
+        billing.set_session_cookie(response, billing_user_id, request)
+    return response
 
 
 @app.get("/rewrite/{job_id}", tags=["rewrite"], summary="Check a rewrite job's status")
-def rewrite_status(job_id: str):
+def rewrite_status(job_id: str, request: Request):
     job = _jobs.get(job_id)
     if job is None:
+        summary = usage.job_summary(job_id)
+        owner = billing.job_owner(job_id) if billing.enabled() else None
+        if owner:
+            user_id, _ = billing.session_user(request, create=False)
+            if user_id != owner:
+                raise HTTPException(status_code=404, detail="Job not found or expired")
+        if summary["calls"] and (owner or not billing.enabled()):
+            archived_job = {"id": job_id, "billing_user_id": owner}
+            return {
+                "job_id": job_id,
+                "status": "error",
+                "error": "The local job stopped or the server restarted. Its usage is preserved. Retry this section to continue.",
+                "usage": _job_usage(archived_job),
+            }
         raise HTTPException(status_code=404, detail="Job not found or expired")
+    if job.get("billing_user_id"):
+        user_id, _ = billing.session_user(request, create=False)
+        if user_id != job["billing_user_id"]:
+            raise HTTPException(status_code=404, detail="Job not found or expired")
+    usage_info = _job_usage(job)
     if job["status"] == "done":
         if job["kind"] == "text":
-            return {"job_id": job_id, "status": "done", "rewritten": job["result"]}
+            return {"job_id": job_id, "status": "done", "rewritten": job["result"], "usage": usage_info}
         return {
             "job_id": job_id,
             "status": "done",
             "download_url": f"/rewrite/{job_id}/download",
+            "usage": usage_info,
         }
     if job["status"] == "error":
-        return {"job_id": job_id, "status": "error", "error": job["error"]}
-    return {"job_id": job_id, "status": job["status"]}
+        return {"job_id": job_id, "status": "error", "error": job["error"], "usage": usage_info}
+    return {"job_id": job_id, "status": job["status"], "usage": usage_info}
 
 
 @app.get("/rewrite/{job_id}/download", tags=["rewrite"], summary="Download a finished file rewrite")
-def rewrite_download(job_id: str):
+def rewrite_download(job_id: str, request: Request):
     job = _jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found or expired")
+    if job.get("billing_user_id"):
+        user_id, _ = billing.session_user(request, create=False)
+        if user_id != job["billing_user_id"]:
+            raise HTTPException(status_code=404, detail="Job not found or expired")
     if job["status"] != "done" or job["kind"] != "file":
         raise HTTPException(status_code=404, detail="Result not ready")
     return Response(

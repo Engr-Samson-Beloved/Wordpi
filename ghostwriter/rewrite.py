@@ -2,6 +2,7 @@ import io
 import json
 import re
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import contextvars
 from copy import deepcopy
 
 from docx import Document
@@ -350,8 +351,14 @@ def _rewrite_chunks(chunks, system_prompt):
     workers = max(1, min(config.REWRITE_MAX_WORKERS, len(chunks)))
     results = {}
     remaining = iter(chunks)
+
+    def submit(executor, chunk):
+        # Preserve the requesting wallet/job identity in each parallel model call.
+        context = contextvars.copy_context()
+        return executor.submit(context.run, _rewrite_chunk, chunk, system_prompt)
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        pending = {executor.submit(_rewrite_chunk, next(remaining), system_prompt)
+        pending = {submit(executor, next(remaining))
                    for _ in range(workers)}
         try:
             while pending:
@@ -361,7 +368,7 @@ def _rewrite_chunks(chunks, system_prompt):
                 for _ in range(len(done)):
                     chunk = next(remaining, None)
                     if chunk is not None:
-                        pending.add(executor.submit(_rewrite_chunk, chunk, system_prompt))
+                        pending.add(submit(executor, chunk))
         except Exception:
             for future in pending:
                 future.cancel()

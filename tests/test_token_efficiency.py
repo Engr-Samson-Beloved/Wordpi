@@ -105,6 +105,7 @@ class TokenEfficiencyTests(unittest.TestCase):
             body = json.loads(send.call_args.args[0].data)
             self.assertEqual(body["max_tokens"], 1024)
             self.assertEqual(usage.summarize()["rewrite"]["reported_tokens"], 125)
+            self.assertEqual(usage.summarize()["rewrite"]["output_words"], 2)
             log = usage._PATH.read_text()
             self.assertNotIn("Private", log)
             self.assertNotIn("test-key", log)

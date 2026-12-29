@@ -7,7 +7,7 @@
   const state = {
     document: null, selected: 0, database: null, storageAvailable: true,
     textMode: 'changes', previewMode: 'original', passage: null,
-    feedbackCandidate: null, feedbackSelection: null
+    feedbackCandidate: null, feedbackSelection: null, billing: null, page: 'review'
   };
   let saveTimer;
   let toastTimer;
@@ -18,6 +18,81 @@
   const words = text => (text.trim().match(/\S+/g) || []).length;
   const number = value => String(value).padStart(2, '0');
   const icon = name => '<svg aria-hidden="true"><use href="#i-' + name + '"/></svg>';
+  const ngn = value => '₦' + Number(value || 0).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const count = value => Number(value || 0).toLocaleString('en-NG');
+  const pi = value => Number(value || 0).toLocaleString('en-NG', { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + ' PI';
+
+  function showWalletBalance(wallet) {
+    const button = byId('wallet-button');
+    if (!button) return;
+    if (!state.billing || !state.billing.enabled) {
+      button.textContent = 'Wallet · unavailable';
+      button.title = 'Prepaid checkout is not configured. Local rewrites remain available.';
+      return;
+    }
+    const balancePi = wallet?.balance_pi ?? Number(wallet?.balance_units || 0) / 1000;
+    button.textContent = 'Wallet · ' + pi(balancePi);
+    button.title = ngn(wallet?.balance_ngn) + ' available in your WordPI wallet';
+  }
+
+  async function refreshWallet() {
+    try {
+      const response = await fetch('/billing/status', { cache: 'no-store' });
+      if (!response.ok) return;
+      state.billing = await response.json();
+      showWalletBalance(state.billing.wallet);
+      byId('settings-button').hidden = Boolean(state.billing.enabled);
+    } catch (_) {
+      const button = byId('wallet-button');
+      if (button) button.textContent = 'Wallet · offline';
+    }
+  }
+
+  function renderGenerationMeter(section) {
+    const meter = byId('generation-meter');
+    if (!meter || !section) return;
+    const usage = section.usage;
+    const visible = section.status === 'generating' || Boolean(usage) || Number.isFinite(section.latestGeneratedWords);
+    meter.hidden = !visible;
+    if (!visible) return;
+    if (!usage) {
+      meter.textContent = 'PI usage updates as each rewrite step finishes. The word count appears when the rewrite is ready.';
+      return;
+    }
+    if (!usage.calls) {
+      meter.textContent = section.status === 'generating'
+        ? 'PI usage updates as each rewrite step finishes. The word count appears when the rewrite is ready.'
+        : 'No PI usage was recorded for this rewrite.';
+      return;
+    }
+    const parts = [];
+    const generating = section.status === 'generating';
+    const finalVersion = section.versions?.[section.versionIndex];
+    const finalWords = Number.isFinite(section.latestGeneratedWords)
+      ? section.latestGeneratedWords
+      : Number.isFinite(finalVersion?.generatedWords) ? finalVersion.generatedWords : null;
+    if (generating) {
+      parts.push(count(usage.output_words || 0) + ' words generated so far');
+    } else if (finalWords !== null) {
+      parts.push(count(finalWords) + ' words in this rewrite');
+    }
+    const usedPi = Number(usage.pi_used || 0);
+    const value = ngn(usage.charge_ngn);
+    parts.push((usage.cost_estimated ? 'Estimated ' : '') + pi(usedPi) + (usage.enabled ? ' burned' : ' used'));
+    parts.push((usage.cost_estimated ? 'about ' : '') + value);
+    if (usage.enabled) parts.push('balance ' + pi(usage.wallet_balance_pi));
+    else parts.push('tracking only · no balance deducted');
+    meter.textContent = parts.join(' · ');
+  }
+
+  function applyJobUsage(section, usage) {
+    if (!usage) return;
+    section.usage = usage;
+    renderGenerationMeter(section);
+    if (usage.enabled && Number.isFinite(Number(usage.wallet_balance_ngn))) {
+      showWalletBalance({ balance_ngn: usage.wallet_balance_ngn, balance_units: usage.wallet_balance_units });
+    }
+  }
 
   async function refreshUsage() {
     try {
@@ -25,11 +100,9 @@
       if (!response.ok) return;
       const usage = await response.json();
       const button = byId('usage-button');
-      button.hidden = !usage.enabled;
-      button.textContent = 'FreeModel today (UTC) · ' + Number(usage.reported_tokens).toLocaleString() +
-        ' tokens · ' + usage.calls + ' calls' +
-        (usage.unreported_calls ? ' · ' + usage.unreported_calls + ' unreported' : '');
-      button.title = 'Local provider-reported usage. Click to refresh. Earlier calls were not recorded.';
+      button.hidden = !usage.tracked;
+      button.textContent = 'Today · ' + pi(usage.pi_used) + ' · ' + count(usage.words_generated) + ' words';
+      button.title = (usage.cost_estimated ? 'Estimated value ' : 'Usage value ') + ngn(usage.ngn_value) + '. Click to refresh.';
     } catch (_) {}
   }
 
@@ -117,7 +190,8 @@
       versionIndex: 0,
       feedback: '',
       jobId: null,
-      error: ''
+      error: '',
+      usage: null
     };
   }
 
@@ -341,6 +415,7 @@
       state.document = doc;
       state.selected = 0;
       state.passage = null;
+      showPage('review', 'Review');
       await saveDocument(doc);
       render();
       notify('Document loaded into the review workspace.');
@@ -381,6 +456,7 @@
 
   function selectSection(index) {
     if (!state.document || index < 0 || index >= state.document.sections.length) return;
+    if (state.page !== 'review') showPage('review', 'Review');
     clearTimeout(saveTimer);
     state.passage = null;
     state.feedbackCandidate = null;
@@ -642,12 +718,15 @@
         const response = await fetch('/review/feedback/' + encodeURIComponent(record.id));
         if (!response.ok) throw new Error('The saved feedback could not be opened.');
         const result = await response.json();
+        applyJobUsage(section, result.usage);
         if (result.status === 'repaired' || result.status === 'approved') {
           if (!result.replacement) throw new Error('The rewrite was empty.');
           const baseVersion = section.versions[section.versionIndex];
           const text = record.baseText.slice(0, record.start) + result.replacement + record.baseText.slice(record.end);
+          section.latestGeneratedWords = words(result.replacement);
           section.versions.push({
-            text, generated: text, kind: 'rewrite', scope: 'feedback', feedback: section.feedback,
+            text, generated: text, generatedWords: section.latestGeneratedWords,
+            kind: 'rewrite', scope: 'feedback', feedback: section.feedback,
             feedbackIds: [...new Set([...(baseVersion?.feedbackIds || []), record.id])], createdAt: Date.now()
           });
           section.versionIndex = section.versions.length - 1;
@@ -673,6 +752,7 @@
       notify('Repair stopped. Your feedback is saved.');
     } finally {
       refreshUsage();
+      refreshWallet();
     }
   }
 
@@ -742,6 +822,7 @@
     const doc = state.document;
     const section = currentSection();
     if (!doc || !section) return;
+    renderGenerationMeter(section);
     renderOutline(doc);
     byId('document-title').textContent = doc.title;
     const meta = byId('metadata');
@@ -867,6 +948,7 @@
         const response = await fetch('/rewrite/' + encodeURIComponent(jobId));
         if (!response.ok) throw new Error('The rewrite job is no longer available. You can retry this section.');
         const result = await response.json();
+        applyJobUsage(section, result.usage);
         if (result.status === 'done') {
           const text = (result.rewritten || '').trim();
           if (!text) throw new Error('The model returned an empty rewrite.');
@@ -879,9 +961,11 @@
           const resultText = passage
             ? passage.baseText.slice(0, passage.start) + text + passage.baseText.slice(passage.end)
             : text;
+          section.latestGeneratedWords = words(text);
           section.versions.push({
             text: resultText,
             generated: resultText,
+            generatedWords: section.latestGeneratedWords,
             kind: 'rewrite',
             scope: passage ? 'passage' : 'section',
             feedbackIds: passage ? [...(section.versions[section.versionIndex]?.feedbackIds || [])] : [],
@@ -911,6 +995,7 @@
       notify('Rewrite stopped. Your source and saved versions are preserved.');
     } finally {
       refreshUsage();
+      refreshWallet();
     }
   }
 
@@ -927,6 +1012,8 @@
     section.pendingPassage = passage ? {
       baseText: passage.baseText, start: passage.start, end: passage.end
     } : null;
+    section.latestGeneratedWords = null;
+    section.usage = null;
     state.passage = null;
     section.status = 'generating';
     section.error = '';
@@ -1479,15 +1566,47 @@
     updateList();
   }
 
+  function showPage(page, title, intro = '') {
+    state.page = page;
+    byId('review-page').hidden = page !== 'review';
+    byId('page-view').hidden = page === 'review';
+    byId('view-label').textContent = title;
+    byId('page-view-title').textContent = title;
+    byId('page-view-intro').textContent = intro;
+    const content = byId('page-view-content');
+    content.replaceChildren();
+    content.classList.remove('settings-layout');
+    [
+      ['review-button', 'review'],
+      ['documents-button', 'documents'],
+      ['guide-button', 'guide'],
+      ['settings-button', 'settings']
+    ].forEach(([id, key]) => {
+      const button = byId(id);
+      const active = page === key;
+      button.classList.toggle('active', active);
+      if (active) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    });
+    return content;
+  }
+
+  function showReviewWorkspace() {
+    showPage('review', 'Review');
+    render();
+  }
+
   async function showDocuments() {
-    const content = openDialog('Documents');
+    const content = showPage('documents', 'Documents', 'Open a saved document and continue where you left off.');
     let documents = state.document ? [state.document] : [];
     try {
       documents = await databaseRequest('readonly', store => store.getAll());
       documents.sort((a, b) => b.updatedAt - a.updatedAt);
     } catch (_) {}
+    if (state.page !== 'documents') return;
     if (!documents.length) {
       const p = document.createElement('p');
+      p.className = 'page-empty-note';
       p.textContent = 'No documents are saved in this browser yet.';
       content.append(p);
     }
@@ -1504,8 +1623,7 @@
         await saveDocument(state.document);
         state.document = doc;
         state.selected = Math.min(doc.selected || 0, doc.sections.length - 1);
-        byId('dialog').close();
-        render();
+        showReviewWorkspace();
         saveDocument(doc);
         resumeJobs(doc);
       });
@@ -1514,8 +1632,9 @@
   }
 
   function showGuide() {
-    const content = openDialog('Workflow guide');
+    const content = showPage('guide', 'Workflow guide', 'A simple path from upload to an approved document.');
     const list = document.createElement('ol');
+    list.className = 'guide-steps';
     [
       'Upload a Word, PDF, or text document. The workspace groups its text by headings and paragraphs.',
       'Rewrite a section or selected passage when you are ready. Approved examples and saved feedback are optional and can be enabled before a rewrite.',
@@ -1530,9 +1649,129 @@
     content.append(list);
   }
 
+  async function showWallet() {
+    await refreshWallet();
+    const content = openDialog('WordPI wallet');
+    const status = state.billing || { enabled: false };
+    const intro = document.createElement('p');
+    intro.className = 'wallet-intro';
+    intro.textContent = status.enabled
+      ? 'Use your Naira balance for WordPI rewrites. Korapay handles checkout. Each rewrite shows its words, PI used, and Naira value. This balance is tied to this browser, so avoid clearing its cookies.'
+      : 'Wallet top-ups are not available yet. You can still track estimated PI and Naira usage after rewrites. No balance is deducted.';
+    content.append(intro);
+    if (!status.enabled) {
+      const rateNote = document.createElement('p');
+      rateNote.className = 'wallet-rate-note';
+      rateNote.textContent = 'Current WordPI value · 1 PI ≈ ' + ngn(status.ngn_per_pi) + '. Rewrite usage is an estimate until wallet top-ups are available.';
+      content.append(rateNote);
+      return;
+    }
+
+    const balancePi = status.wallet?.balance_pi ?? Number(status.wallet?.balance_units || 0) / 1000;
+    const balance = document.createElement('div');
+    balance.className = 'wallet-balance-card';
+    balance.innerHTML = '<span>Available balance</span><strong></strong><small></small>';
+    balance.querySelector('strong').textContent = pi(balancePi);
+    balance.querySelector('small').textContent = ngn(status.wallet?.balance_ngn) + ' Naira value';
+    content.append(balance);
+
+    const rate = document.createElement('p');
+    rate.className = 'wallet-rate-note';
+    rate.textContent = 'Calculation · PI used × ' + ngn(status.ngn_per_pi) + ' per PI = Naira value.';
+    content.append(rate);
+
+    const form = document.createElement('form');
+    form.className = 'wallet-form';
+    const amountLabel = document.createElement('label');
+    amountLabel.className = 'wallet-field';
+    amountLabel.append(document.createTextNode('Top-up amount in naira'));
+    const amount = document.createElement('input');
+    amount.type = 'number';
+    amount.min = String(status.minimum_topup_ngn || 1000);
+    amount.max = '2000000';
+    amount.step = '1000';
+    amount.value = '1000';
+    amount.className = 'settings-control';
+    amountLabel.append(amount);
+    const preview = document.createElement('small');
+    preview.className = 'wallet-preview';
+    amountLabel.append(preview);
+    form.append(amountLabel);
+    const emailLabel = document.createElement('label');
+    emailLabel.className = 'wallet-field';
+    emailLabel.append(document.createTextNode('Email for your payment receipt'));
+    const email = document.createElement('input');
+    email.type = 'email';
+    email.required = true;
+    email.maxLength = 254;
+    email.autocomplete = 'email';
+    email.placeholder = 'you@example.com';
+    email.className = 'settings-control';
+    emailLabel.append(email);
+    form.append(emailLabel);
+    const error = document.createElement('small');
+    error.className = 'wallet-error';
+    error.setAttribute('role', 'alert');
+    form.append(error);
+    const submit = document.createElement('button');
+    submit.type = 'submit';
+    submit.className = 'button primary wallet-submit';
+    submit.textContent = 'Continue to secure payment';
+    form.append(submit);
+    content.append(form);
+
+    const updatePreview = () => {
+      const amountNgn = Number(amount.value) || 0;
+      const creditsPi = status.ngn_per_pi > 0 ? amountNgn / status.ngn_per_pi : 0;
+      preview.textContent = 'Estimated credit · ' + pi(creditsPi) + ' · ' + ngn(amountNgn);
+    };
+    amount.addEventListener('input', updatePreview);
+    updatePreview();
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      error.textContent = '';
+      submit.disabled = true;
+      submit.textContent = 'Opening payment…';
+      try {
+        const response = await fetch('/billing/topup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount_ngn: Number(amount.value), email: email.value.trim() })
+        });
+        const result = await response.json();
+        if (!response.ok || !result.authorization_url) throw new Error(result.detail || 'Payment could not be started.');
+        window.location.assign(result.authorization_url);
+      } catch (failure) {
+        error.textContent = failure.message || 'Payment could not be started.';
+        submit.disabled = false;
+        submit.textContent = 'Continue to secure payment';
+      }
+    });
+
+    const recent = status.recent || [];
+    if (recent.length) {
+      const heading = document.createElement('h3');
+      heading.className = 'wallet-history-title';
+      heading.textContent = 'Recent activity';
+      const list = document.createElement('div');
+      list.className = 'wallet-history';
+      recent.forEach(item => {
+        const row = document.createElement('div');
+        row.className = 'wallet-history-row';
+        const kind = document.createElement('span');
+        kind.textContent = item.kind === 'usage' ? 'Rewrite usage' : item.kind === 'topup' ? 'Wallet top-up' : 'Balance adjustment';
+        const units = document.createElement('strong');
+        const sign = item.delta_pi >= 0 ? '+' : '−';
+        units.textContent = sign + pi(Math.abs(item.delta_pi)) + ' · ' + sign + ngn(Math.abs(item.delta_ngn));
+        row.append(kind, units);
+        list.append(row);
+      });
+      content.append(heading, list);
+    }
+  }
+
   async function showSettings() {
-    const content = openDialog('Local API settings');
-    byId('dialog').classList.add('settings-dialog');
+    const content = showPage('settings', 'API settings', 'Manage the provider keys and models used on this computer.');
     content.classList.add('settings-layout');
     const note = document.createElement('p');
     note.className = 'settings-intro';
@@ -2065,9 +2304,11 @@
       renderPreview();
     });
   });
+  byId('review-button').addEventListener('click', showReviewWorkspace);
   byId('documents-button').addEventListener('click', showDocuments);
   byId('guide-button').addEventListener('click', showGuide);
   byId('settings-button').addEventListener('click', showSettings);
+  byId('wallet-button').addEventListener('click', showWallet);
   byId('close-dialog').addEventListener('click', () => byId('dialog').close());
 
   window.addEventListener('dragenter', event => {
@@ -2096,6 +2337,12 @@
   async function initialize() {
     byId('usage-button').addEventListener('click', refreshUsage);
     refreshUsage();
+    await refreshWallet();
+    const paymentResult = new URLSearchParams(window.location.search).get('payment');
+    if (paymentResult) {
+      history.replaceState(null, '', window.location.pathname + window.location.hash);
+      notify(paymentResult === 'success' ? 'Payment confirmed. Your WordPI wallet is ready.' : 'Payment was not confirmed. No wallet credit was added.');
+    }
     await openDatabase();
     let id;
     try { id = localStorage.getItem('ghostwriter-current-document'); } catch (_) {}
