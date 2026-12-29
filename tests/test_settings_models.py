@@ -12,13 +12,14 @@ from ghostwriter import config, llm, local_settings
 
 
 class SettingsModelCatalogTests(unittest.TestCase):
-    def test_freemodel_catalog_keeps_all_chat_model_families(self):
+    def test_freemodel_catalog_omits_grok_and_non_chat_models(self):
         from api import main
 
         payload = {
             "data": [
                 {"id": "google/gemini-3.8-flash", "type": "chat"},
                 {"id": "gpt-6-luna", "type": "chat"},
+                {"id": "grok-4.7", "type": "chat"},
                 {"id": "deepseek/deepseek-v4.1-flash", "type": "chat"},
                 {"id": "qwen/qwen3", "type": "chat"},
                 {"id": "text-embedding", "type": "embedding"},

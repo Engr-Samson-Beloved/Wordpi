@@ -26,7 +26,7 @@ RETAIL_USD_PER_PACK = Decimal("11")
 MIN_TOPUP_NGN = 1_000
 SUPPORTED_MODEL_DEFAULT = "gemini-3.8-flash"
 MODEL_PLAN_TOKEN_RATES = {
-    "grok-4.7": (Decimal("1"), Decimal("1")),
+    "gpt-6-luna": (Decimal("1"), Decimal("4")),
     "gemini-3.8-flash": (Decimal("8.4"), Decimal("42")),
     "gemini-4-carbon": (Decimal("18"), Decimal("90")),
 }
@@ -194,6 +194,8 @@ def supported_model():
 
 def model_plan_token_rates(model):
     model = str(model or "").strip().lower()
+    if "grok" in model:
+        return None
     rates = MODEL_PLAN_TOKEN_RATES.get(model)
     if rates:
         return rates
@@ -207,14 +209,14 @@ def model_supported(model):
 
 
 def default_rewrite_model():
-    preferred = "grok-4.7"
+    preferred = "gpt-6-luna"
     return preferred if model_supported(preferred) else supported_model()
 
 
 def rewrite_model_options():
     configured = supported_model()
     labels = {
-        "grok-4.7": "Fast · Grok 4.7 · 1× token rate",
+        "gpt-6-luna": "Luna · GPT-6 Luna · 1× input / 4× output",
         "gemini-3.8-flash": "Balanced · Gemini 3.8 Flash · 8.4× / 42× tokens",
         "gemini-4-carbon": "Max · Gemini 4 Carbon · 18× / 90× tokens",
     }
@@ -1150,8 +1152,8 @@ def reserve_request(user_id, job_id, model, input_chars, max_output_tokens):
     _release_stale_reservations(user_id)
     _apply_due_daily_refill(user_id)
     input_rate, output_rate = model_plan_token_rates(model)
-    chars_per_token = Decimal("3.0") if model == "grok-4.7" else Decimal("2.5")
-    output_safety_factor = Decimal("1.1") if model == "grok-4.7" else Decimal("1.5")
+    chars_per_token = Decimal("3.0") if model == "gpt-6-luna" else Decimal("2.5")
+    output_safety_factor = Decimal("1.1") if model == "gpt-6-luna" else Decimal("1.5")
     input_bound = (Decimal(max(0, int(input_chars))) / chars_per_token).to_integral_value(rounding=ROUND_CEILING)
     output_bound = Decimal(max(0, int(max_output_tokens)))
     reserve_estimate = input_bound * input_rate + output_bound * output_rate * output_safety_factor

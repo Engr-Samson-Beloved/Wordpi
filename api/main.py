@@ -479,6 +479,8 @@ def list_provider_models(data: ModelCatalogInput, request: Request):
         if not model_id:
             continue
         lowered_id = model_id.lower()
+        if data.provider == "freemodel" and "grok" in lowered_id:
+            continue
         if data.provider == "gemini":
             methods = item.get("supportedGenerationMethods") or []
             if methods and "generateContent" not in methods:

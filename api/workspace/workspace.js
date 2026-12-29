@@ -60,7 +60,7 @@
       return option;
     }));
     select.value = selectedModel;
-    select.title = 'These are FreeModel plan-token costs, not a speed multiplier. Grok 4.7 uses 1×. Gemini 4 Carbon uses 18× input and 90× output.';
+    select.title = 'These are FreeModel plan-token costs, not a speed multiplier. GPT-6 Luna uses 1× input and 4× output. Gemini 4 Carbon uses 18× input and 90× output.';
     state.rewriteModel = selectedModel;
   }
 
