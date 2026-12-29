@@ -87,7 +87,11 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(billing.calculate_plan_units("gemini-3.8-flash", usage_report), 320)
         self.assertEqual(
             {model["id"] for model in billing.rewrite_model_options()},
-            {"gpt-6-luna", "gemini-3.8-flash", "gemini-4-carbon"},
+            {"gpt-6-luna", "gemini-3.8-flash"},
+        )
+        self.assertEqual(
+            {model["label"] for model in billing.rewrite_model_options()},
+            {"Low burn", "High burn"},
         )
         self.assertEqual(billing.default_rewrite_model(), "gpt-6-luna")
         self.assertFalse(billing.model_supported("grok-4.7"))

@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f6f8f5">
   <title>WordPI · Review workspace</title>
-  <link rel="stylesheet" href="/workspace/workspace.css?v=20261230-modelmenu2x1">
+  <link rel="stylesheet" href="/workspace/workspace.css?v=20261230-rewriteburnmenu1">
   <script defer src="/workspace/vendor/jszip.min.js"></script>
   <script defer src="/workspace/vendor/docx-preview.min.js"></script>
-  <script defer src="/workspace/workspace.js?v=20261230-modelmenu2x1"></script>
+  <script defer src="/workspace/workspace.js?v=20261230-rewriteburnmenu1"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -56,12 +56,6 @@
       <header class="topbar">
         <div class="breadcrumbs"><span>Workspace</span><svg><use href="#i-chevron"/></svg><strong id="view-label">Review</strong></div>
         <div class="top-actions">
-          <div class="rewrite-model-picker" id="rewrite-model-picker" hidden>
-            <button class="button secondary rewrite-model-trigger" id="rewrite-model-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-model-menu">
-              <span id="rewrite-model-current">Luna · 1×</span><span class="rewrite-model-chevron" aria-hidden="true">▾</span>
-            </button>
-            <div class="rewrite-model-menu" id="rewrite-model-menu" role="menu" aria-label="Choose rewrite model" hidden></div>
-          </div>
           <button class="button secondary" id="wallet-button" title="Prepaid WordPI rewrite wallet">Wallet · checking</button>
           <button class="button secondary" id="copy-document-button"><svg><use href="#i-copy"/></svg>Copy document</button>
           <button class="button primary" id="upload-button"><svg><use href="#i-upload"/></svg>Upload document</button>
@@ -105,7 +99,10 @@
                 <p id="focus-text"></p>
                 <div class="focus-actions">
                   <button class="button secondary compact" id="clear-passage-button">Clear</button>
-                  <button class="button primary compact" id="rewrite-passage-button"><svg><use href="#i-spark"/></svg>Rewrite passage</button>
+                  <div class="rewrite-action-menu" data-rewrite-action="passage">
+                    <button class="button primary compact rewrite-model-trigger" id="rewrite-passage-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-passage-menu"><svg><use href="#i-spark"/></svg>Rewrite passage</button>
+                    <div class="rewrite-model-menu" id="rewrite-passage-menu" role="menu" aria-label="Choose burn rate for passage rewrite" hidden></div>
+                  </div>
                 </div>
               </div>
               <div class="empty-output" id="empty-output">
@@ -114,7 +111,10 @@
                 <p>Generate a draft for this section, then review and edit it here.</p>
                 <div class="empty-actions">
                   <button class="button secondary" id="skip-button" title="Keep the original text and approve this section"><svg><use href="#i-chevron"/></svg>Skip &amp; continue</button>
-                  <button class="button primary" id="rewrite-button"><svg><use href="#i-spark"/></svg>Rewrite section</button>
+                  <div class="rewrite-action-menu" data-rewrite-action="section">
+                    <button class="button primary rewrite-model-trigger" id="rewrite-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-section-menu"><svg><use href="#i-spark"/></svg>Rewrite section</button>
+                    <div class="rewrite-model-menu" id="rewrite-section-menu" role="menu" aria-label="Choose burn rate for section rewrite" hidden></div>
+                  </div>
                 </div>
               </div>
               <div class="output-editor" id="output-editor" hidden>
@@ -143,7 +143,10 @@
                   <div class="focus-actions">
                     <button class="button secondary compact" id="cancel-feedback-button">Cancel</button>
                     <button class="button secondary compact" id="save-feedback-button">Save feedback</button>
-                    <button class="button primary compact" id="repair-feedback-button"><svg><use href="#i-spark"/></svg>Rewrite selection</button>
+                    <div class="rewrite-action-menu" data-rewrite-action="feedback">
+                      <button class="button primary compact rewrite-model-trigger" id="repair-feedback-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-feedback-menu"><svg><use href="#i-spark"/></svg>Rewrite selection</button>
+                      <div class="rewrite-model-menu" id="rewrite-feedback-menu" role="menu" aria-label="Choose burn rate for selection rewrite" hidden></div>
+                    </div>
                   </div>
                 </div>
                 <details class="saved-feedback" id="saved-feedback" hidden>
@@ -161,7 +164,10 @@
             <div class="control-actions">
               <button class="button secondary" id="reopen-button" hidden>Reopen for review</button>
               <button class="button secondary" id="skip-review-button">Skip &amp; keep original</button>
-              <button class="button secondary" id="retry-button"><svg><use href="#i-refresh"/></svg>Rewrite again</button>
+              <div class="rewrite-action-menu" data-rewrite-action="retry">
+                <button class="button secondary rewrite-model-trigger" id="retry-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-again-menu"><svg><use href="#i-refresh"/></svg>Rewrite again</button>
+                <div class="rewrite-model-menu" id="rewrite-again-menu" role="menu" aria-label="Choose burn rate for rewrite again" hidden></div>
+              </div>
               <button class="button primary" id="approve-button"><svg><use href="#i-check"/></svg>Approve &amp; continue</button>
             </div>
           </div>

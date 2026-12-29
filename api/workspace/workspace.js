@@ -14,6 +14,7 @@
   let dragDepth = 0;
   let previewGeneration = 0;
   let previewCleanup = [];
+  let activeModelMenuTrigger = null;
 
   const words = text => (text.trim().match(/\S+/g) || []).length;
   const number = value => String(value).padStart(2, '0');
@@ -39,14 +40,13 @@
   }
 
   function showRewriteModels(status) {
-    const picker = byId('rewrite-model-picker');
-    const trigger = byId('rewrite-model-trigger');
-    const current = byId('rewrite-model-current');
-    const menu = byId('rewrite-model-menu');
-    if (!picker || !trigger || !current || !menu) return;
-    const models = Array.isArray(status?.rewrite_models) ? status.rewrite_models : [];
-    picker.hidden = !status?.enabled || !models.length;
-    if (picker.hidden) return;
+    const menus = Array.from(document.querySelectorAll('.rewrite-model-menu'));
+    const models = status?.enabled && Array.isArray(status?.rewrite_models) ? status.rewrite_models : [];
+    if (!menus.length || !models.length) {
+      if (!models.length) state.rewriteModel = '';
+      menus.forEach(menu => { menu.replaceChildren(); menu.hidden = true; });
+      return;
+    }
     const accountId = status.account?.account_id || 'browser';
     const storageKey = 'wordpi-rewrite-model:' + accountId;
     let savedModel = '';
@@ -55,32 +55,31 @@
     const selectedModel = models.some(model => model.id === preferred)
       ? preferred : models.some(model => model.id === status.default_rewrite_model)
         ? status.default_rewrite_model : models[0].id;
-    const menuWasOpen = !menu.hidden;
-    const selected = models.find(model => model.id === selectedModel) || models[0];
-    current.textContent = selected.label || selected.id;
-    trigger.title = 'Choose a rewrite model. Luna burns PI tokens at 1× and Gemini at 2×.';
-    menu.replaceChildren(...models.map(model => {
-      const option = document.createElement('button');
-      option.type = 'button';
-      option.className = 'rewrite-model-option';
-      option.setAttribute('role', 'menuitemradio');
-      option.setAttribute('aria-checked', String(model.id === selectedModel));
-      option.dataset.modelId = model.id;
-      option.textContent = model.label || model.id;
-      return option;
-    }));
-    menu.hidden = !menuWasOpen;
-    trigger.setAttribute('aria-expanded', String(menuWasOpen));
     state.rewriteModel = selectedModel;
+    menus.forEach(menu => {
+      const wasOpen = !menu.hidden;
+      menu.replaceChildren(...models.map(model => {
+        const option = document.createElement('button');
+        option.type = 'button';
+        option.className = 'rewrite-model-option';
+        option.setAttribute('role', 'menuitemradio');
+        option.setAttribute('aria-checked', String(model.id === selectedModel));
+        option.dataset.modelId = model.id;
+        option.textContent = model.label || 'High burn';
+        return option;
+      }));
+      menu.hidden = !wasOpen;
+      menu.closest('.rewrite-action-menu')?.querySelector('.rewrite-model-trigger')
+        ?.setAttribute('aria-expanded', String(wasOpen));
+    });
   }
 
   function closeRewriteModelMenu(restoreFocus = false) {
-    const menu = byId('rewrite-model-menu');
-    const trigger = byId('rewrite-model-trigger');
-    if (!menu || !trigger) return;
-    menu.hidden = true;
-    trigger.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) trigger.focus();
+    document.querySelectorAll('.rewrite-model-menu').forEach(menu => { menu.hidden = true; });
+    document.querySelectorAll('.rewrite-model-trigger').forEach(trigger => trigger.setAttribute('aria-expanded', 'false'));
+    const trigger = activeModelMenuTrigger;
+    activeModelMenuTrigger = null;
+    if (restoreFocus && trigger) trigger.focus();
   }
 
   function selectRewriteModel(modelId) {
@@ -90,7 +89,30 @@
     const accountId = state.billing?.account?.account_id || 'browser';
     try { localStorage.setItem('wordpi-rewrite-model:' + accountId, modelId); } catch (_) {}
     showRewriteModels(state.billing);
-    closeRewriteModelMenu(true);
+    closeRewriteModelMenu();
+  }
+
+  function selectedBurnLabel() {
+    const models = state.billing?.rewrite_models || [];
+    return models.find(model => model.id === state.rewriteModel)?.label || 'Low burn';
+  }
+
+  function setRewriteActionLabel(button, actionText, iconName) {
+    if (!button) return;
+    const canChooseBurn = state.billing?.enabled && state.billing?.rewrite_models?.length;
+    const burn = canChooseBurn ? ' <span class="rewrite-burn-label">' + selectedBurnLabel() + '</span><span class="rewrite-model-chevron" aria-hidden="true">▾</span>' : '';
+    button.innerHTML = icon(iconName) + actionText + burn;
+  }
+
+  function runRewriteAction(action) {
+    if (action === 'passage') {
+      const passage = activePassage(currentSection());
+      if (passage) startRewrite(passage);
+    } else if (action === 'feedback') {
+      saveSelectionFeedback(true);
+    } else {
+      rewriteSection();
+    }
   }
 
   async function refreshWallet() {
@@ -843,7 +865,7 @@
       const response = await fetch('/review/feedback/' + encodeURIComponent(record.id) +
         '/repair?' + new URLSearchParams({
           use_examples: String(byId('use-examples').checked),
-          model: state.rewriteModel || ''
+          model: state.billing?.enabled ? state.rewriteModel : ''
         }), { method: 'POST' });
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || 'The repair could not start.');
@@ -962,7 +984,9 @@
     rewriteButton.disabled = !unlocked;
     skipButton.hidden = generating;
     skipButton.disabled = !unlocked;
-    rewriteButton.innerHTML = icon('spark') + (section.error ? 'Retry rewrite' : 'Rewrite section');
+    setRewriteActionLabel(rewriteButton, section.error ? 'Retry rewrite' : 'Rewrite section', 'spark');
+    setRewriteActionLabel(byId('rewrite-passage-button'), 'Rewrite passage', 'spark');
+    setRewriteActionLabel(byId('repair-feedback-button'), 'Rewrite selection', 'spark');
 
     if (hasOutput && !generating) {
       const approved = section.status === 'approved';
@@ -978,6 +1002,7 @@
       byId('skip-review-button').hidden = approved;
       byId('skip-review-button').disabled = !unlocked;
       byId('retry-button').disabled = !unlocked;
+      setRewriteActionLabel(byId('retry-button'), 'Rewrite again', 'refresh');
       byId('reopen-button').hidden = !approved;
       byId('approve-button').disabled = !version.text.trim() || !unlocked;
       byId('version-label').hidden = section.versions.length < 2;
@@ -2503,7 +2528,6 @@
   byId('file-input').addEventListener('change', event => {
     if (event.target.files[0]) loadFile(event.target.files[0]);
   });
-  byId('rewrite-button').addEventListener('click', rewriteSection);
   document.addEventListener('selectionchange', captureFeedbackSelection);
   byId('diff-text').addEventListener('mouseup', captureFeedbackSelection);
   ['select', 'mouseup', 'keyup'].forEach(event => byId('output-text').addEventListener(event, captureFeedbackSelection));
@@ -2516,7 +2540,6 @@
     byId('flag-selection-button').disabled = true;
   });
   byId('save-feedback-button').addEventListener('click', () => saveSelectionFeedback(false));
-  byId('repair-feedback-button').addEventListener('click', () => saveSelectionFeedback(true));
   byId('copy-document-button').addEventListener('click', showCopyDocument);
   byId('copy-source-button').addEventListener('click', () => {
     const section = currentSection();
@@ -2535,13 +2558,8 @@
     state.passage = null;
     render();
   });
-  byId('rewrite-passage-button').addEventListener('click', () => {
-    const passage = activePassage(currentSection());
-    if (passage) startRewrite(passage);
-  });
   byId('skip-button').addEventListener('click', skipSection);
   byId('skip-review-button').addEventListener('click', skipSection);
-  byId('retry-button').addEventListener('click', rewriteSection);
   byId('approve-button').addEventListener('click', approveSection);
   byId('reopen-button').addEventListener('click', () => {
     currentSection().status = 'review';
@@ -2644,41 +2662,56 @@
 
   async function initialize() {
     byId('usage-button').addEventListener('click', refreshUsage);
-    const modelPicker = byId('rewrite-model-picker');
-    const modelTrigger = byId('rewrite-model-trigger');
-    const modelMenu = byId('rewrite-model-menu');
-    modelTrigger.addEventListener('click', () => {
-      const shouldOpen = modelMenu.hidden;
-      modelMenu.hidden = !shouldOpen;
-      modelTrigger.setAttribute('aria-expanded', String(shouldOpen));
-      if (shouldOpen) modelMenu.querySelector('[aria-checked="true"]')?.focus();
+    document.querySelectorAll('.rewrite-model-trigger').forEach(trigger => {
+      trigger.addEventListener('click', () => {
+        const wrapper = trigger.closest('.rewrite-action-menu');
+        const menu = wrapper?.querySelector('.rewrite-model-menu');
+        if (!state.billing?.enabled || !menu?.children.length) {
+          runRewriteAction(wrapper?.dataset.rewriteAction);
+          return;
+        }
+        if (!menu.hidden) {
+          closeRewriteModelMenu();
+          return;
+        }
+        closeRewriteModelMenu();
+        activeModelMenuTrigger = trigger;
+        menu.hidden = false;
+        trigger.setAttribute('aria-expanded', 'true');
+        menu.querySelector('[aria-checked="true"]')?.focus();
+      });
     });
-    modelMenu.addEventListener('click', event => {
-      const option = event.target.closest('.rewrite-model-option');
-      if (option) selectRewriteModel(option.dataset.modelId);
-    });
-    modelMenu.addEventListener('keydown', event => {
-      const options = Array.from(modelMenu.querySelectorAll('.rewrite-model-option'));
-      const currentIndex = options.indexOf(document.activeElement);
-      if (!options.length) return;
-      let nextIndex = currentIndex;
-      if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1 + options.length) % options.length;
-      else if (event.key === 'ArrowUp') nextIndex = (currentIndex - 1 + options.length) % options.length;
-      else if (event.key === 'Home') nextIndex = 0;
-      else if (event.key === 'End') nextIndex = options.length - 1;
-      else if (event.key === 'Escape') {
+    document.querySelectorAll('.rewrite-model-menu').forEach(menu => {
+      menu.addEventListener('click', event => {
+        const option = event.target.closest('.rewrite-model-option');
+        if (!option) return;
+        const action = menu.closest('.rewrite-action-menu')?.dataset.rewriteAction;
+        selectRewriteModel(option.dataset.modelId);
+        runRewriteAction(action);
+      });
+      menu.addEventListener('keydown', event => {
+        const options = Array.from(menu.querySelectorAll('.rewrite-model-option'));
+        const currentIndex = options.indexOf(document.activeElement);
+        if (!options.length) return;
+        let nextIndex = currentIndex;
+        if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1 + options.length) % options.length;
+        else if (event.key === 'ArrowUp') nextIndex = (currentIndex - 1 + options.length) % options.length;
+        else if (event.key === 'Home') nextIndex = 0;
+        else if (event.key === 'End') nextIndex = options.length - 1;
+        else if (event.key === 'Escape') {
+          event.preventDefault();
+          closeRewriteModelMenu(true);
+          return;
+        } else return;
         event.preventDefault();
-        closeRewriteModelMenu(true);
-        return;
-      } else return;
-      event.preventDefault();
-      options[nextIndex]?.focus();
+        options[nextIndex]?.focus();
+      });
     });
     document.addEventListener('click', event => {
-      if (modelPicker && !modelPicker.contains(event.target)) closeRewriteModelMenu();
+      if (!event.target.closest('.rewrite-action-menu')) closeRewriteModelMenu();
     });
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && modelMenu && !modelMenu.hidden) closeRewriteModelMenu(true);
+      if (event.key === 'Escape' && document.querySelector('.rewrite-model-menu:not([hidden])')) closeRewriteModelMenu(true);
     });
     window.setInterval(() => {
       if (!document.hidden && state.billing?.enabled) refreshWallet();

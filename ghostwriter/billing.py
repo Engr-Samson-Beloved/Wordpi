@@ -214,16 +214,11 @@ def default_rewrite_model():
 
 
 def rewrite_model_options():
-    configured = supported_model()
-    labels = {
-        "gpt-6-luna": "Luna · GPT-6 Luna · 1× burn",
-        "gemini-3.8-flash": "Gemini 3.8 Flash · 2× burn",
-        "gemini-4-carbon": "Gemini 4 Carbon · 2× burn",
-    }
-    models = [{"id": model, "label": label} for model, label in labels.items()]
-    if configured not in labels and model_supported(configured):
-        models.insert(0, {"id": configured, "label": "Configured · " + configured})
-    return models
+    choices = (
+        ("gpt-6-luna", "Low burn"),
+        ("gemini-3.8-flash", "High burn"),
+    )
+    return [{"id": model, "label": label} for model, label in choices if model_supported(model)]
 
 
 def public_status():
