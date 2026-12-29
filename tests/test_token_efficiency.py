@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -24,7 +25,8 @@ class TokenEfficiencyTests(unittest.TestCase):
 
     def test_reasoning_output_budget_has_room_for_short_passages(self):
         with patch.object(config, "FREEMODEL_OUTPUT_LIMIT", 8192):
-            self.assertEqual(config.output_budget(5), 4096)
+            self.assertEqual(config.output_budget(5), 2048)
+            self.assertGreaterEqual(config.output_budget(100), 512 + 12 * 100)
             self.assertLessEqual(config.output_budget(10000), 8192)
 
     def test_oversized_input_is_blocked_before_network(self):
@@ -62,7 +64,7 @@ class TokenEfficiencyTests(unittest.TestCase):
             with patch.dict("os.environ", {"FREEMODEL_API_KEY": "test-key"}), patch.object(
                 llm.urllib.request, "urlopen", return_value=response
             ):
-                with self.assertRaisesRegex(RuntimeError, "output limit"):
+                with self.assertRaisesRegex(RuntimeError, "response limit"):
                     llm._ask_freemodel("Input", "Guide", 0.4, max_output_tokens=1024)
             entry = json.loads(usage._PATH.read_text())
             self.assertEqual(entry["finish_reason"], "length")
@@ -109,6 +111,32 @@ class TokenEfficiencyTests(unittest.TestCase):
             log = usage._PATH.read_text()
             self.assertNotIn("Private", log)
             self.assertNotIn("test-key", log)
+
+    def test_freemodel_overload_retries_once_and_uses_successful_response(self):
+        payload = {
+            "choices": [{"message": {"content": "Recovered rewrite."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+        with TemporaryDirectory() as directory, patch.object(usage, "_PATH", Path(directory) / "usage.jsonl"), \
+             patch.dict("os.environ", {"FREEMODEL_API_KEY": "test-key", "WORDPI_BILLING_ENABLED": "false"}), \
+             patch.object(llm, "_request_freemodel", side_effect=[
+                 llm.FreeModelTransientError("HTTP 503 empty_answer"), payload
+             ]) as request, patch.object(llm.time, "sleep") as sleep:
+            result = llm._ask_freemodel("Input", "Guide", 0.4, max_output_tokens=512)
+        self.assertEqual(result, "Recovered rewrite.")
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(0.75)
+
+    def test_freemodel_http_503_empty_answer_is_marked_retryable(self):
+        error_body = b'{"error":{"message":"The model returned no answer this time.","code":"empty_answer"}}'
+        provider_error = HTTPError(
+            "https://freemodel.in/v1/chat/completions", 503, "Service Unavailable", {}, io.BytesIO(error_body)
+        )
+        with patch.dict("os.environ", {"FREEMODEL_API_KEY": "test-key"}), patch.object(
+            llm.urllib.request, "urlopen", side_effect=provider_error
+        ):
+            with self.assertRaisesRegex(llm.FreeModelTransientError, "HTTP 503"):
+                llm._request_freemodel("Input", "Guide", 0.4, max_output_tokens=512)
 
     def test_preferred_feedback_needs_no_model_call(self):
         with TemporaryDirectory() as directory, patch.object(review_memory, "_DB_PATH", Path(directory) / "db"), \

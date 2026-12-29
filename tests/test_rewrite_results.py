@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from ghostwriter import rewrite
+from ghostwriter import billing, rewrite
 
 
 class RewriteResultTests(unittest.TestCase):
@@ -46,6 +46,25 @@ class RewriteResultTests(unittest.TestCase):
         self.assertIn("Residents can draw on", result)
         self.assertEqual(ask.call_count, 2)
         self.assertIn("too close to the original", ask.call_args_list[1].args[0])
+
+    @patch("ghostwriter.rewrite.llm.ask")
+    def test_wallet_shortage_during_optional_voice_pass_keeps_completed_draft(self, ask):
+        ask.side_effect = [
+            '{"1":"The public library provides important information resources to residents."}',
+            billing.WalletInsufficientBalanceError(
+                "This request needs a safety reserve of 5,216 PI tokens."
+            ),
+        ]
+        warnings = []
+        result = rewrite.rewrite_document(
+            "The public library provides many important information resources to residents.",
+            "The author writes in a direct, personal voice.",
+            force_rewrite=True,
+            warnings=warnings,
+        )
+        self.assertEqual(result, "The public library provides important information resources to residents.")
+        self.assertEqual(ask.call_count, 2)
+        self.assertTrue(warnings and "best completed draft" in warnings[0])
 
     @patch("ghostwriter.rewrite.llm.ask")
     def test_heading_preserved_for_document_rewrite(self, ask):

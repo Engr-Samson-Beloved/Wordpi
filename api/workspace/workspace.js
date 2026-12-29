@@ -6,7 +6,7 @@
   const XML = 'http://www.w3.org/XML/1998/namespace';
   const state = {
     document: null, selected: 0, database: null, storageAvailable: true,
-    textMode: 'changes', previewMode: 'original', passage: null,
+    textMode: 'changes', previewMode: 'original', passage: null, rewriteModel: '',
     feedbackCandidate: null, feedbackSelection: null, billing: null, page: 'review'
   };
   let saveTimer;
@@ -21,6 +21,7 @@
   const ngn = value => '₦' + Number(value || 0).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const count = value => Number(value || 0).toLocaleString('en-NG');
   const pi = value => Number(value || 0).toLocaleString('en-NG', { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + ' PI';
+  const piTokens = units => count(units) + ' PI tokens';
 
   function showWalletBalance(wallet) {
     const button = byId('wallet-button');
@@ -30,9 +31,37 @@
       button.title = 'Prepaid checkout is not configured. Local rewrites remain available.';
       return;
     }
-    const balancePi = wallet?.balance_pi ?? Number(wallet?.balance_units || 0) / 1000;
-    button.textContent = 'Wallet · ' + pi(balancePi);
-    button.title = ngn(wallet?.balance_ngn) + ' available in your WordPI wallet';
+    const units = wallet?.balance_units ?? Math.round(Number(wallet?.balance_pi || 0) * 1000);
+    const reserved = Number(wallet?.reserved_units || 0);
+    button.textContent = 'Wallet · ' + count(units) + ' PI · ' + ngn(wallet?.balance_ngn) + (reserved ? ' available' : '');
+    button.title = piTokens(units) + ' available · ' + ngn(wallet?.balance_ngn) + ' Naira value' +
+      (reserved ? ' · ' + piTokens(reserved) + ' temporarily reserved during an active rewrite, not yet final usage' : '');
+  }
+
+  function showRewriteModels(status) {
+    const picker = byId('rewrite-model-picker');
+    const select = byId('rewrite-model-select');
+    if (!picker || !select) return;
+    const models = Array.isArray(status?.rewrite_models) ? status.rewrite_models : [];
+    picker.hidden = !status?.enabled || !models.length;
+    if (picker.hidden) return;
+    const accountId = status.account?.account_id || 'browser';
+    const storageKey = 'wordpi-rewrite-model:' + accountId;
+    let savedModel = '';
+    try { savedModel = localStorage.getItem(storageKey) || ''; } catch (_) {}
+    const preferred = savedModel || status.default_rewrite_model || models[0].id;
+    const selectedModel = models.some(model => model.id === preferred)
+      ? preferred : models.some(model => model.id === status.default_rewrite_model)
+        ? status.default_rewrite_model : models[0].id;
+    select.replaceChildren(...models.map(model => {
+      const option = document.createElement('option');
+      option.value = model.id;
+      option.textContent = model.label || model.id;
+      return option;
+    }));
+    select.value = selectedModel;
+    select.title = 'These are FreeModel plan-token costs, not a speed multiplier. Grok 4.7 uses 1×. Gemini 4 Carbon uses 18× input and 90× output.';
+    state.rewriteModel = selectedModel;
   }
 
   async function refreshWallet() {
@@ -41,6 +70,7 @@
       if (!response.ok) return;
       state.billing = await response.json();
       showWalletBalance(state.billing.wallet);
+      showRewriteModels(state.billing);
       byId('settings-button').hidden = Boolean(state.billing.enabled);
     } catch (_) {
       const button = byId('wallet-button');
@@ -61,7 +91,9 @@
     }
     if (!usage.calls) {
       meter.textContent = section.status === 'generating'
-        ? 'PI usage updates as each rewrite step finishes. The word count appears when the rewrite is ready.'
+        ? (usage.reserved_pi_tokens
+          ? piTokens(usage.reserved_pi_tokens) + ' temporarily reserved. Final PI usage will update when this rewrite step finishes.'
+          : 'PI usage updates as each rewrite step finishes. The word count appears when the rewrite is ready.')
         : 'No PI usage was recorded for this rewrite.';
       return;
     }
@@ -77,10 +109,17 @@
       parts.push(count(finalWords) + ' words in this rewrite');
     }
     const usedPi = Number(usage.pi_used || 0);
+    const usedUnits = usage.pi_tokens_used ?? Math.round(usedPi * 1000);
     const value = ngn(usage.charge_ngn);
-    parts.push((usage.cost_estimated ? 'Estimated ' : '') + pi(usedPi) + (usage.enabled ? ' burned' : ' used'));
+    parts.push((usage.cost_estimated ? 'Estimated ' : '') + piTokens(usedUnits) + (usage.enabled ? ' burned' : ' used'));
     parts.push((usage.cost_estimated ? 'about ' : '') + value);
-    if (usage.enabled) parts.push('balance ' + pi(usage.wallet_balance_pi));
+    if (Number(usage.reserved_pi_tokens || 0) > 0) {
+      parts.push(piTokens(usage.reserved_pi_tokens) + ' temporarily reserved');
+    }
+    if (usage.enabled) {
+      parts.push('balance ' + piTokens(usage.wallet_balance_units ?? Math.round(Number(usage.wallet_balance_pi || 0) * 1000)) +
+        ' (' + ngn(usage.wallet_balance_ngn) + ')');
+    }
     else parts.push('tracking only · no balance deducted');
     meter.textContent = parts.join(' · ');
   }
@@ -90,7 +129,11 @@
     section.usage = usage;
     renderGenerationMeter(section);
     if (usage.enabled && Number.isFinite(Number(usage.wallet_balance_ngn))) {
-      showWalletBalance({ balance_ngn: usage.wallet_balance_ngn, balance_units: usage.wallet_balance_units });
+      showWalletBalance({
+        balance_ngn: usage.wallet_balance_ngn,
+        balance_units: usage.wallet_balance_units,
+        reserved_units: usage.wallet_reserved_units
+      });
     }
   }
 
@@ -101,7 +144,7 @@
       const usage = await response.json();
       const button = byId('usage-button');
       button.hidden = !usage.tracked;
-      button.textContent = 'Today · ' + pi(usage.pi_used) + ' · ' + count(usage.words_generated) + ' words';
+      button.textContent = 'Today · ' + piTokens(usage.pi_tokens_used ?? Math.round(Number(usage.pi_used || 0) * 1000)) + ' · ' + count(usage.words_generated) + ' words';
       button.title = (usage.cost_estimated ? 'Estimated value ' : 'Usage value ') + ngn(usage.ngn_value) + '. Click to refresh.';
     } catch (_) {}
   }
@@ -191,6 +234,7 @@
       feedback: '',
       jobId: null,
       error: '',
+      warning: '',
       usage: null
     };
   }
@@ -768,7 +812,10 @@
     await saveDocument(doc);
     try {
       const response = await fetch('/review/feedback/' + encodeURIComponent(record.id) +
-        '/repair?use_examples=' + byId('use-examples').checked, { method: 'POST' });
+        '/repair?' + new URLSearchParams({
+          use_examples: String(byId('use-examples').checked),
+          model: state.rewriteModel || ''
+        }), { method: 'POST' });
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || 'The repair could not start.');
       await pollFeedbackRepair(doc, section, record);
@@ -853,8 +900,10 @@
     const hasOutput = Boolean(version);
     const generating = section.status === 'generating';
     const errorBanner = byId('rewrite-error');
-    errorBanner.hidden = !section.error || !hasOutput || generating;
-    errorBanner.textContent = section.error ? 'Rewrite failed. The previous version was kept. ' + section.error : '';
+    errorBanner.hidden = !(section.error || section.warning) || !hasOutput || generating;
+    errorBanner.textContent = section.error
+      ? 'Rewrite failed. The previous version was kept. ' + section.error
+      : (section.warning || '');
     const passage = !generating ? activePassage(section) : null;
     byId('empty-output').hidden = Boolean(passage) || (hasOutput && !generating);
     byId('passage-focus').hidden = !passage;
@@ -977,9 +1026,10 @@
           section.jobId = null;
           section.pendingPassage = null;
           section.error = '';
+          section.warning = result.warning || '';
           await saveDocument(doc);
           if (state.document === doc) render();
-          notify('Rewrite ready for review.');
+          notify(section.warning || 'Rewrite ready for review.');
           return;
         }
         if (result.status === 'error') throw new Error(result.error || 'The rewrite failed.');
@@ -990,6 +1040,7 @@
       section.jobId = null;
       section.pendingPassage = null;
       section.error = error.message || 'The rewrite could not be completed.';
+      section.warning = '';
       await saveDocument(doc);
       if (state.document === doc) render();
       notify('Rewrite stopped. Your source and saved versions are preserved.');
@@ -1017,12 +1068,14 @@
     state.passage = null;
     section.status = 'generating';
     section.error = '';
+    section.warning = '';
     render();
     await saveDocument(doc);
     try {
       const form = new FormData();
       form.append('draft', passage ? passage.text : section.source);
       form.append('use_examples', String(byId('use-examples').checked));
+      if (state.billing?.enabled && state.rewriteModel) form.append('model', state.rewriteModel);
       let prompt = buildPrompt(doc, section);
       if (passage) {
         prompt += '\n\nRewrite only the selected passage. Use the surrounding text for context and return only the selected passage.\n' +
@@ -1039,6 +1092,7 @@
     } catch (error) {
       section.status = section.versions.length ? 'review' : 'error';
       section.error = error.message || 'Could not start the rewrite.';
+      section.warning = '';
       section.jobId = null;
       section.pendingPassage = null;
       await saveDocument(doc);
@@ -1656,7 +1710,9 @@
     const intro = document.createElement('p');
     intro.className = 'wallet-intro';
     intro.textContent = status.enabled
-      ? 'Use your Naira balance for WordPI rewrites. Korapay handles checkout. Each rewrite shows its words, PI used, and Naira value. This balance is tied to this browser, so avoid clearing its cookies.'
+      ? (status.account?.authenticated
+          ? 'Your PI balance is linked to your WordPI account and follows your account when you sign in again. Each rewrite shows its words, PI used, and Naira value.'
+          : 'Your current PI balance is saved in this browser. Create a WordPI account to link it to a stable account ID and keep access when you sign in again.')
       : 'Wallet top-ups are not available yet. You can still track estimated PI and Naira usage after rewrites. No balance is deducted.';
     content.append(intro);
     if (!status.enabled) {
@@ -1667,12 +1723,14 @@
       return;
     }
 
-    const balancePi = status.wallet?.balance_pi ?? Number(status.wallet?.balance_units || 0) / 1000;
+    const balanceUnits = status.wallet?.balance_units ?? Math.round(Number(status.wallet?.balance_pi || 0) * 1000);
     const balance = document.createElement('div');
     balance.className = 'wallet-balance-card';
     balance.innerHTML = '<span>Available balance</span><strong></strong><small></small>';
-    balance.querySelector('strong').textContent = pi(balancePi);
-    balance.querySelector('small').textContent = ngn(status.wallet?.balance_ngn) + ' Naira value';
+    balance.querySelector('strong').textContent = piTokens(balanceUnits);
+    const walletReserved = Number(status.wallet?.reserved_units || 0);
+    balance.querySelector('small').textContent = 'Available value · ' + ngn(status.wallet?.balance_ngn) +
+      (walletReserved ? ' · ' + piTokens(walletReserved) + ' temporarily reserved, not yet burned' : '');
     content.append(balance);
 
     const rate = document.createElement('p');
@@ -1680,75 +1738,294 @@
     rate.textContent = 'Calculation · PI used × ' + ngn(status.ngn_per_pi) + ' per PI = Naira value.';
     content.append(rate);
 
-    const form = document.createElement('form');
-    form.className = 'wallet-form';
-    const amountLabel = document.createElement('label');
-    amountLabel.className = 'wallet-field';
-    amountLabel.append(document.createTextNode('Top-up amount in naira'));
-    const amount = document.createElement('input');
-    amount.type = 'number';
-    amount.min = String(status.minimum_topup_ngn || 1000);
-    amount.max = '2000000';
-    amount.step = '1000';
-    amount.value = '1000';
-    amount.className = 'settings-control';
-    amountLabel.append(amount);
-    const preview = document.createElement('small');
-    preview.className = 'wallet-preview';
-    amountLabel.append(preview);
-    form.append(amountLabel);
-    const emailLabel = document.createElement('label');
-    emailLabel.className = 'wallet-field';
-    emailLabel.append(document.createTextNode('Email for your payment receipt'));
-    const email = document.createElement('input');
-    email.type = 'email';
-    email.required = true;
-    email.maxLength = 254;
-    email.autocomplete = 'email';
-    email.placeholder = 'you@example.com';
-    email.className = 'settings-control';
-    emailLabel.append(email);
-    form.append(emailLabel);
-    const error = document.createElement('small');
-    error.className = 'wallet-error';
-    error.setAttribute('role', 'alert');
-    form.append(error);
-    const submit = document.createElement('button');
-    submit.type = 'submit';
-    submit.className = 'button primary wallet-submit';
-    submit.textContent = 'Continue to secure payment';
-    form.append(submit);
-    content.append(form);
+    if (!status.accounts_enabled) {
+      const setup = document.createElement('p');
+      setup.className = 'wallet-account-required';
+      setup.textContent = 'Account sign-in is not configured. Add SUPABASE_URL and either SUPABASE_ANON_KEY or SUPABASE_PUBLISHABLE_KEY to the server .env file, then restart WordPI.';
+      content.append(setup);
+      return;
+    }
 
-    const updatePreview = () => {
-      const amountNgn = Number(amount.value) || 0;
-      const creditsPi = status.ngn_per_pi > 0
-        ? Math.floor(Math.max(0, amountNgn / status.ngn_per_pi) * 1000) / 1000
-        : 0;
-      preview.textContent = 'Estimated credit · ' + pi(creditsPi) + ' · ' + ngn(amountNgn);
-    };
-    amount.addEventListener('input', updatePreview);
-    updatePreview();
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      error.textContent = '';
-      submit.disabled = true;
-      submit.textContent = 'Opening payment…';
-      try {
-        const response = await fetch('/billing/topup', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ amount_ngn: Number(amount.value), email: email.value.trim() })
+    const accountCard = document.createElement('section');
+    accountCard.className = 'wallet-account-card';
+    const accountHeader = document.createElement('div');
+    accountHeader.className = 'wallet-account-header';
+    const accountTitle = document.createElement('div');
+    const accountHeading = document.createElement('h3');
+    accountHeading.textContent = status.account?.authenticated
+      ? 'WordPI account'
+      : status.account?.pending_confirmation ? 'Confirm your email' : 'Keep your wallet with your account';
+    const accountSubtitle = document.createElement('p');
+    accountSubtitle.textContent = status.account?.authenticated
+      ? (status.account?.daily_refill?.enabled
+          ? 'This account refills to ' + piTokens(status.account.daily_refill.tokens) + ' (' + ngn(status.account.daily_refill.amount_ngn) + ') once every 24 hours.'
+          : 'Your wallet balance is linked to this account.')
+      : status.account?.pending_confirmation
+        ? 'Your wallet is linked. Confirm the email Supabase sent, then sign in here.'
+        : 'Creating an account links the balance already shown above. You will need your email and password to sign in elsewhere.';
+    accountTitle.append(accountHeading, accountSubtitle);
+    accountHeader.append(accountTitle);
+    accountCard.append(accountHeader);
+    if (status.account?.authenticated && status.account?.daily_refill?.enabled) {
+      const refillTime = document.createElement('small');
+      refillTime.className = 'wallet-preview';
+      refillTime.textContent = 'Next refill · ' + new Date(status.account.daily_refill.next_refill_at * 1000).toLocaleString();
+      accountCard.append(refillTime);
+    }
+
+    if (status.account?.authenticated) {
+      const identity = document.createElement('div');
+      identity.className = 'wallet-account-identity';
+      const emailRow = document.createElement('div');
+      emailRow.innerHTML = '<span>Email</span><strong></strong>';
+      emailRow.querySelector('strong').textContent = status.account.email || '';
+      const idRow = document.createElement('div');
+      idRow.innerHTML = '<span>WordPI ID</span><strong></strong>';
+      idRow.querySelector('strong').textContent = status.account.account_id || '';
+      identity.append(emailRow, idRow);
+      const logout = document.createElement('button');
+      logout.type = 'button';
+      logout.className = 'button secondary wallet-account-logout';
+      logout.textContent = 'Sign out';
+      logout.addEventListener('click', async () => {
+        logout.disabled = true;
+        try {
+          const response = await fetch('/account/logout', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.detail || 'Could not sign out.');
+          byId('dialog').close();
+          await showWallet();
+        } catch (failure) {
+          notify(failure.message || 'Could not sign out.');
+          logout.disabled = false;
+        }
+      });
+      accountCard.append(identity, logout);
+    } else {
+      const accountBody = document.createElement('div');
+      accountBody.className = 'wallet-account-body';
+      const modeSwitch = document.createElement('div');
+      modeSwitch.className = 'wallet-account-modes';
+      const accountError = document.createElement('small');
+      accountError.className = 'wallet-error';
+      accountError.setAttribute('role', 'alert');
+      const renderAccountForm = mode => {
+        accountBody.replaceChildren();
+        accountError.textContent = '';
+        modeSwitch.replaceChildren();
+        [['register', 'Create account'], ['login', 'Sign in']].forEach(([value, label]) => {
+          const modeButton = document.createElement('button');
+          modeButton.type = 'button';
+          modeButton.className = 'wallet-account-mode' + (mode === value ? ' is-active' : '');
+          modeButton.textContent = label;
+          modeButton.setAttribute('aria-pressed', String(mode === value));
+          modeButton.addEventListener('click', () => renderAccountForm(value));
+          modeSwitch.append(modeButton);
         });
-        const result = await response.json();
-        if (!response.ok || !result.authorization_url) throw new Error(result.detail || 'Payment could not be started.');
-        window.location.assign(result.authorization_url);
-      } catch (failure) {
-        error.textContent = failure.message || 'Payment could not be started.';
-        submit.disabled = false;
-        submit.textContent = 'Continue to secure payment';
+        const accountForm = document.createElement('form');
+        accountForm.className = 'wallet-account-form';
+        const emailField = document.createElement('label');
+        emailField.className = 'wallet-field';
+        emailField.append(document.createTextNode('Email'));
+        const accountEmail = document.createElement('input');
+        accountEmail.type = 'email';
+        accountEmail.required = true;
+        accountEmail.maxLength = 254;
+        accountEmail.autocomplete = 'email';
+        accountEmail.placeholder = 'you@example.com';
+        accountEmail.className = 'settings-control';
+        emailField.append(accountEmail);
+        const passwordField = document.createElement('label');
+        passwordField.className = 'wallet-field';
+        passwordField.append(document.createTextNode('Password'));
+        const password = document.createElement('input');
+        password.type = 'password';
+        password.required = true;
+        password.maxLength = 1024;
+        password.minLength = mode === 'register' ? 12 : 1;
+        password.autocomplete = mode === 'register' ? 'new-password' : 'current-password';
+        password.className = 'settings-control';
+        passwordField.append(password);
+        accountForm.append(emailField, passwordField);
+        if (mode === 'register') {
+          const confirmField = document.createElement('label');
+          confirmField.className = 'wallet-field';
+          confirmField.append(document.createTextNode('Confirm password'));
+          const confirm = document.createElement('input');
+          confirm.type = 'password';
+          confirm.required = true;
+          confirm.minLength = 12;
+          confirm.maxLength = 1024;
+          confirm.autocomplete = 'new-password';
+          confirm.className = 'settings-control';
+          confirmField.append(confirm);
+          accountForm.append(confirmField);
+          password.addEventListener('input', () => {
+            confirm.setCustomValidity(confirm.value && confirm.value !== password.value ? 'Passwords do not match.' : '');
+          });
+          confirm.addEventListener('input', () => {
+            confirm.setCustomValidity(confirm.value !== password.value ? 'Passwords do not match.' : '');
+          });
+        }
+        const submitAccount = document.createElement('button');
+        submitAccount.type = 'submit';
+        submitAccount.className = 'button primary wallet-account-submit';
+        submitAccount.textContent = mode === 'register' ? 'Create account and link wallet' : 'Sign in';
+        accountForm.append(accountError, submitAccount);
+        accountForm.addEventListener('submit', async event => {
+          event.preventDefault();
+          accountError.textContent = '';
+          submitAccount.disabled = true;
+          submitAccount.textContent = mode === 'register' ? 'Creating account…' : 'Signing in…';
+          try {
+            const response = await fetch('/account/' + mode, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email: accountEmail.value.trim(), password: password.value })
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.detail || 'Account request failed.');
+            byId('dialog').close();
+            await showWallet();
+          } catch (failure) {
+            accountError.textContent = failure.message || 'Account request failed.';
+            submitAccount.disabled = false;
+            submitAccount.textContent = mode === 'register' ? 'Create account and link wallet' : 'Sign in';
+          }
+        });
+        accountBody.append(accountForm);
+      };
+      if (status.account?.pending_confirmation) {
+        const pending = document.createElement('p');
+        pending.className = 'wallet-account-required';
+        pending.textContent = 'Check ' + (status.account.email || 'your email') + ' for the confirmation message from Supabase. Your current wallet remains linked while you confirm.';
+        accountCard.append(pending);
       }
-    });
+      accountCard.append(modeSwitch, accountBody);
+      renderAccountForm(status.account?.pending_confirmation ? 'login' : 'register');
+    }
+    content.append(accountCard);
+
+    if (!status.account?.authenticated) {
+      const topupHint = document.createElement('p');
+      topupHint.className = 'wallet-account-required';
+      topupHint.textContent = status.account?.pending_confirmation
+        ? 'Confirm your email and sign in before adding PI. Your current browser balance is still available for rewrites.'
+        : 'Create an account or sign in before adding PI. Rewrites can still use a balance already in this browser.';
+      content.append(topupHint);
+      return;
+    }
+
+    if (status.test_refill_enabled) {
+      const refillPanel = document.createElement('div');
+      refillPanel.className = 'wallet-form';
+      const testRefillAmount = ngn(status.test_refill_ngn);
+      const note = document.createElement('small');
+      note.className = 'wallet-preview';
+      note.textContent = 'Developer test refill · restores this account to ' + testRefillAmount + ' of wallet value · no payment';
+      const error = document.createElement('small');
+      error.className = 'wallet-error';
+      error.setAttribute('role', 'alert');
+      const refill = document.createElement('button');
+      refill.type = 'button';
+      refill.className = 'button primary wallet-submit';
+      refill.textContent = 'Refill test balance';
+      refill.addEventListener('click', async () => {
+        error.textContent = '';
+        refill.disabled = true;
+        refill.textContent = 'Refilling…';
+        try {
+          const response = await fetch('/billing/test-refill', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.detail || 'Test refill failed.');
+          await refreshWallet();
+          byId('dialog').close();
+          await showWallet();
+          const refillValue = ngn(result.target_ngn || status.test_refill_ngn);
+          notify(result.refilled ? 'Test balance refilled to ' + refillValue + '.' : 'Test balance is already at ' + refillValue + '.');
+        } catch (failure) {
+          error.textContent = failure.message || 'Test refill failed.';
+          refill.disabled = false;
+          refill.textContent = 'Refill test balance';
+        }
+      });
+      refillPanel.append(note, error, refill);
+      content.append(refillPanel);
+    } else {
+      const form = document.createElement('form');
+      form.className = 'wallet-form';
+      const amountLabel = document.createElement('label');
+      amountLabel.className = 'wallet-field';
+      amountLabel.append(document.createTextNode('Top-up amount in naira'));
+      const amount = document.createElement('input');
+      amount.type = 'number';
+      amount.min = String(status.minimum_topup_ngn || 1000);
+      amount.max = '2000000';
+      amount.step = '1000';
+      amount.value = '1000';
+      amount.className = 'settings-control';
+      amountLabel.append(amount);
+      const preview = document.createElement('small');
+      preview.className = 'wallet-preview';
+      amountLabel.append(preview);
+      form.append(amountLabel);
+      const emailLabel = document.createElement('label');
+      emailLabel.className = 'wallet-field';
+      emailLabel.append(document.createTextNode('Email for your payment receipt'));
+      const email = document.createElement('input');
+      email.type = 'email';
+      email.required = true;
+      email.maxLength = 254;
+      email.autocomplete = 'email';
+      email.value = status.account.email || '';
+      email.className = 'settings-control';
+      emailLabel.append(email);
+      form.append(emailLabel);
+      const error = document.createElement('small');
+      error.className = 'wallet-error';
+      error.setAttribute('role', 'alert');
+      form.append(error);
+      const submit = document.createElement('button');
+      submit.type = 'submit';
+      submit.className = 'button primary wallet-submit';
+      submit.textContent = 'Continue to secure payment';
+      form.append(submit);
+      content.append(form);
+
+      const updatePreview = () => {
+        const amountNgn = Number(amount.value) || 0;
+        const creditsUnits = status.ngn_per_pi > 0
+          ? Math.floor(Math.max(0, amountNgn / status.ngn_per_pi) * 1000)
+          : 0;
+        preview.textContent = 'Estimated credit · ' + piTokens(creditsUnits) + ' · ' + ngn(amountNgn);
+      };
+      amount.addEventListener('input', updatePreview);
+      updatePreview();
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        error.textContent = '';
+        submit.disabled = true;
+        submit.textContent = 'Opening payment…';
+        try {
+          const response = await fetch('/billing/topup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ amount_ngn: Number(amount.value), email: email.value.trim() })
+          });
+          const result = await response.json();
+          if (!response.ok || !result.authorization_url) throw new Error(result.detail || 'Payment could not be started.');
+          window.location.assign(result.authorization_url);
+        } catch (failure) {
+          error.textContent = failure.message || 'Payment could not be started.';
+          submit.disabled = false;
+          submit.textContent = 'Continue to secure payment';
+        }
+      });
+    }
 
     const recent = status.recent || [];
     if (recent.length) {
@@ -1761,10 +2038,10 @@
         const row = document.createElement('div');
         row.className = 'wallet-history-row';
         const kind = document.createElement('span');
-        kind.textContent = item.kind === 'usage' ? 'Rewrite usage' : item.kind === 'topup' ? 'Wallet top-up' : 'Balance adjustment';
+        kind.textContent = item.kind === 'usage' ? 'Rewrite usage' : item.kind === 'topup' ? 'Wallet top-up' : item.kind === 'grant' ? 'WordPI credit' : item.kind === 'refill' ? 'Daily refill' : item.kind === 'test_refill' ? 'Test refill' : 'Balance adjustment';
         const units = document.createElement('strong');
         const sign = item.delta_pi >= 0 ? '+' : '−';
-        units.textContent = sign + pi(Math.abs(item.delta_pi)) + ' · ' + sign + ngn(Math.abs(item.delta_ngn));
+        units.textContent = sign + piTokens(Math.abs(item.delta_units ?? Math.round(Number(item.delta_pi || 0) * 1000))) + ' · ' + sign + ngn(Math.abs(item.delta_ngn));
         row.append(kind, units);
         list.append(row);
       });
@@ -2338,6 +2615,17 @@
 
   async function initialize() {
     byId('usage-button').addEventListener('click', refreshUsage);
+    byId('rewrite-model-select').addEventListener('change', event => {
+      state.rewriteModel = event.currentTarget.value;
+      const accountId = state.billing?.account?.account_id || 'browser';
+      try { localStorage.setItem('wordpi-rewrite-model:' + accountId, state.rewriteModel); } catch (_) {}
+    });
+    window.setInterval(() => {
+      if (!document.hidden && state.billing?.enabled) refreshWallet();
+    }, 60_000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.billing?.enabled) refreshWallet();
+    });
     refreshUsage();
     await refreshWallet();
     const paymentResult = new URLSearchParams(window.location.search).get('payment');

@@ -130,7 +130,7 @@ This uses stored examples in model prompts. It does not change the model's weigh
 
 ## Performance / timeouts
 
-The full author voice guide is included with rewrite calls. Batches contain up to eight sentences, and near-copies receive up to two additional rewrite attempts. This favors voice matching and distinct wording over minimum token use. A failed job is not automatically restarted in full. Parallel workers reduce elapsed time without reducing tokens.
+The full author voice guide is included with rewrite calls. Batches contain up to eight sentences, and near-copies may receive one extra voice-difference pass. A completed first-pass draft is kept if an optional refinement cannot run. A failed job is not automatically restarted in full. Parallel workers reduce elapsed time without reducing tokens.
 
 The workspace footer displays locally recorded, provider-reported FreeModel usage for the current UTC day. Click it to refresh. For a breakdown, run
 
@@ -159,9 +159,19 @@ WORDPI_SESSION_SECRET=use-a-long-random-secret
 
 The server must use HTTPS in a public deployment. The dedicated `WORDPI_FREEMODEL_API_KEY` is used for prepaid calls and is never returned to the browser. Customer top-ups are credited only after server-side Korapay transaction verification. The signed webhook is configured as `https://your-wordpi-domain.example/billing/korapay/webhook`. Minimum top-up is ₦1,000. Credits follow the selected WordPI price of $11 per 30 million FreeModel plan units. Korapay's merchant-borne transaction fees reduce WordPI's proceeds and do not increase the user's credited amount.
 
-The live meter distinguishes raw provider-reported tokens from model-weighted plan units. WordPI displays PI, with 1 PI equal to 1,000 weighted plan units. The section meter works in local mode even when Korapay is off, without deducting a balance. If FreeModel omits token usage for a successful response, WordPI uses an explicitly marked text-length estimate. The active paid model is restricted to `WORDPI_BILLING_MODEL` because plan-token weights vary by model. API-key settings and model tests are disabled while prepaid service mode is active so customers cannot change the shared provider or run unmetered test calls.
+Naira top-ups are converted into PI-token balance using the configured WordPI price, and the wallet displays both the remaining PI tokens and their Naira value. The live meter distinguishes raw provider-reported tokens from model-weighted plan units. WordPI displays PI, with 1 PI equal to 1,000 weighted plan units. The section meter works in local mode even when Korapay is off, without deducting a balance. If FreeModel omits token usage for a successful response, WordPI uses an explicitly marked text-length estimate. Prepaid users can choose Fast with Grok 4.7, Balanced with Gemini 3.8 Flash, or Max with Gemini 4 Carbon. `WORDPI_BILLING_MODEL` supplies the configured default when a model choice is unavailable. Model-weighted plan-token rates differ by choice. API-key settings and model tests are disabled while prepaid service mode is active so customers cannot change the shared provider or run unmetered test calls.
 
-This initial wallet identifies a customer with a signed browser cookie. It does not yet include sign-in, email verification, or account recovery. A customer who clears browser cookies can lose access to the associated balance, so add a proper account and recovery flow before accepting public customer funds. Wallet records live in `data/billing.sqlite3`; keep that file and the session secret backed up together.
+WordPI account passwords and email confirmation are handled by Supabase Auth. WordPI assigns a stable `WP-...` account ID and uses revocable server-side sessions. Creating an account links the wallet already open in that browser. Sign-in resolves the Supabase user to the same WordPI wallet record, so its PI balance and ledger remain together across browser sessions. New top-ups require a signed-in account. If someone signs in while a different browser wallet still has PI or a payment in progress, WordPI blocks the switch and leaves both balances untouched.
+
+Add the Supabase project URL and public client key to `.env`, then restart WordPI.
+
+```dotenv
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_ANON_KEY=your-anon-or-publishable-key
+# Alternatively, set SUPABASE_PUBLISHABLE_KEY instead of SUPABASE_ANON_KEY.
+```
+
+Use the anon or publishable key here. Do not put a Supabase service-role or secret key in the browser. Supabase email confirmation follows the project Auth settings. If confirmation is enabled, a new user confirms the email first, then signs in to establish the WordPI session. WordPI account sessions last up to 30 days. Password reset is not wired into the app yet. Wallets, account-to-wallet mappings, and WordPI sessions live in `data/billing.sqlite3`, so back up that file and the session secret together and use persistent storage for a deployed service. The Supabase Auth user is remote, while wallet balances remain in the WordPI SQLite database.
 
 ## Project layout
 

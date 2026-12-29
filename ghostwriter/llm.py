@@ -14,6 +14,10 @@ _gemini_clients: dict[str, object] = {}
 _client_lock = threading.Lock()
 
 
+class FreeModelTransientError(RuntimeError):
+    """A provider response that is safe to retry after a short delay."""
+
+
 def _get_groq_client(api_key: str | None = None):
     api_key = (api_key or os.getenv(config.GROQ_API_KEY, "")).strip()
     if not api_key:
@@ -277,7 +281,7 @@ def _ask_groq(
     raise last_err
 
 
-def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_output_tokens=None):
+def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_output_tokens=None, *, model=None):
     from . import billing
 
     user_id, _ = billing.request_context()
@@ -292,10 +296,11 @@ def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
-    body_data = {"model": config.FREEMODEL_MODEL, "messages": messages, "temperature": temperature}
+    model = model or config.FREEMODEL_MODEL
+    body_data = {"model": model, "messages": messages, "temperature": temperature}
     if max_output_tokens is not None:
         body_data["max_tokens"] = max_output_tokens
-    if config.FREEMODEL_MODEL.lower().startswith(("gemini-3", "google/gemini-3")):
+    if model.lower().startswith(("gemini-3", "google/gemini-3")):
         body_data["reasoning_effort"] = config.FREEMODEL_REASONING_EFFORT
     body = json.dumps(body_data).encode("utf-8")
     request = urllib.request.Request(
@@ -312,6 +317,10 @@ def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_
             payload = json.load(response)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")[:1000]
+        if e.code in (502, 503, 504):
+            raise FreeModelTransientError(
+                f"FreeModel API returned HTTP {e.code}: {detail}"
+            ) from e
         raise RuntimeError(f"FreeModel API returned HTTP {e.code}: {detail}") from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"FreeModel connection failed: {e.reason}") from e
@@ -331,16 +340,17 @@ def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_o
     max_output_tokens = min(max_output_tokens or config.FREEMODEL_OUTPUT_LIMIT,
                             config.FREEMODEL_OUTPUT_LIMIT)
     user_id, job_id = billing.request_context()
+    model = billing.request_model(config.FREEMODEL_MODEL)
     reservation_id = None
     if billing.enabled():
         if not user_id:
             raise RuntimeError("A WordPI wallet session is required for server-funded generation.")
-        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(config.FREEMODEL_MODEL):
+        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(model):
             raise RuntimeError(
-                "Prepaid wallet generation is available only with the configured FreeModel Gemini model."
+                "Prepaid wallet generation is available only with a supported FreeModel model."
             )
         reservation_id = billing.reserve_request(
-            user_id, job_id, config.FREEMODEL_MODEL, input_chars, max_output_tokens
+            user_id, job_id, model, input_chars, max_output_tokens
         )
     start = time.monotonic()
     output = ""
@@ -350,7 +360,24 @@ def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_o
     chargeable_response = False
     wallet_charged_units = None
     try:
-        payload = _request_freemodel(prompt, system_prompt, temperature, max_output_tokens)
+        payload = None
+        for attempt in range(3):
+            try:
+                payload = _request_freemodel(
+                    prompt, system_prompt, temperature, max_output_tokens, model=model
+                )
+                break
+            except FreeModelTransientError as error:
+                if attempt == 2:
+                    if billing.enabled():
+                        raise RuntimeError(
+                            "The rewrite service stayed overloaded after three attempts. "
+                            "No PI tokens were charged. Please retry shortly."
+                        ) from error
+                    raise RuntimeError(
+                        "The rewrite service stayed overloaded after three attempts. Please retry shortly."
+                    ) from error
+                time.sleep(0.75 * (attempt + 1))
         reported = payload.get("usage")
         try:
             choice = payload["choices"][0]
@@ -359,24 +386,24 @@ def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_o
             raise RuntimeError("FreeModel returned an unexpected chat-completion response") from e
         finish_reason = choice.get("finish_reason")
         output = content if isinstance(content, str) else ""
-        chargeable_response = bool(output.strip())
         if str(finish_reason or "").lower() in ("length", "max_tokens"):
             raise RuntimeError(
-                "FreeModel reached its output limit. The incomplete draft was discarded. "
-                "The request now uses low Gemini reasoning effort."
+                "The model hit its response limit before finishing this rewrite. "
+                "The previous text was kept and this incomplete response was not charged."
             )
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError("FreeModel returned an empty response")
         output = content.strip()
+        chargeable_response = True
         status = "ok"
         return output
     finally:
         billable_plan_units = (
-            billing.calculate_plan_units(config.FREEMODEL_MODEL, reported) if chargeable_response else None
+            billing.calculate_plan_units(model, reported) if chargeable_response else None
         )
         if billable_plan_units is None and chargeable_response:
             billable_plan_units = billing.estimate_plan_units(
-                config.FREEMODEL_MODEL, input_chars, len(output)
+                model, input_chars, len(output)
             )
         if reservation_id:
             wallet_charged_units = billing.settle_request(
@@ -385,7 +412,7 @@ def _ask_freemodel(prompt, system_prompt, temperature, *, purpose="other", max_o
                 estimated_units=billable_plan_units,
             )
         usage.record(
-            model=config.FREEMODEL_MODEL, purpose=purpose, elapsed=time.monotonic() - start,
+            model=model, purpose=purpose, elapsed=time.monotonic() - start,
             input_chars=input_chars, output_chars=len(output),
             provider_usage=reported, status=status, finish_reason=finish_reason,
             output_limit=max_output_tokens, system_chars=len(system_prompt or ""), prompt_chars=len(prompt),

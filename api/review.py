@@ -19,6 +19,7 @@ def _public_usage(job_id, owner=None):
         "calls": summary.get("calls", 0),
         "output_words": summary.get("output_words", 0),
         "unreported_calls": summary.get("unreported_calls", 0),
+        "pi_tokens_used": units,
         "pi_used": float(billing.pi_for_plan_units(units)),
         "cost_estimated": not paid or bool(summary.get("unreported_calls")),
         "charge_ngn": float(billing.ngn_per_pi() * billing.pi_for_plan_units(units)),
@@ -26,6 +27,7 @@ def _public_usage(job_id, owner=None):
     if paid and owner:
         wallet_state = billing.wallet(owner)
         result["wallet_balance_pi"] = wallet_state["balance_pi"]
+        result["wallet_balance_units"] = wallet_state["balance_units"]
         result["wallet_balance_ngn"] = wallet_state["balance_ngn"]
     return result
 
@@ -105,10 +107,15 @@ def feedback_status(feedback_id: str, request: Request):
 
 
 @router.post("/feedback/{feedback_id}/repair", status_code=202)
-async def repair_feedback(feedback_id: str, request: Request, response: Response, use_examples: bool = False):
+async def repair_feedback(
+    feedback_id: str, request: Request, response: Response,
+    use_examples: bool = False, model: str | None = None,
+):
     user_id, created_session = _paid_user(request, create=True)
+    default_model = billing.default_rewrite_model() if billing.enabled() else config.FREEMODEL_MODEL
+    selected_model = (model or default_model).strip()
     if billing.enabled():
-        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(config.FREEMODEL_MODEL):
+        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(selected_model):
             raise HTTPException(status_code=503, detail="Feedback repair is not available right now. Please try again later.")
     if review_memory.get_feedback(feedback_id, user_id=user_id) is None:
         raise HTTPException(status_code=404, detail="Feedback not found.")
@@ -118,7 +125,7 @@ async def repair_feedback(feedback_id: str, request: Request, response: Response
         raise HTTPException(status_code=404, detail="Feedback not found.")
     if review_memory.begin_repair(feedback_id, user_id=user_id):
         async def run_repair():
-            with billing.job_context(user_id, job_id):
+            with billing.job_context(user_id, job_id, selected_model):
                 await asyncio.to_thread(
                     review_memory.repair_feedback, feedback_id, use_examples, user_id
                 )

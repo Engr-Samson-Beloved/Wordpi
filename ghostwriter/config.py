@@ -22,14 +22,15 @@ KEEP_RATIO = float(os.environ.get("GHOSTWRITER_KEEP_RATIO", "0"))
 REWRITE_CHUNK_SIZE = int(os.environ.get("GHOSTWRITER_CHUNK_SIZE", "8"))
 REWRITE_MAX_WORKERS = int(os.environ.get("GHOSTWRITER_MAX_WORKERS", "4"))
 REWRITE_TEMPERATURE = float(os.environ.get("GHOSTWRITER_TEMPERATURE", "0.8"))
-FREEMODEL_OUTPUT_LIMIT = max(1024, int(os.environ.get("FREEMODEL_OUTPUT_LIMIT", "4096")))
+FREEMODEL_OUTPUT_LIMIT = max(2048, int(os.environ.get("FREEMODEL_OUTPUT_LIMIT", "4096")))
 FREEMODEL_INPUT_CHAR_LIMIT = max(2000, int(os.environ.get("FREEMODEL_INPUT_CHAR_LIMIT", "16000")))
 FREEMODEL_REASONING_EFFORT = os.environ.get("FREEMODEL_REASONING_EFFORT", "minimal")
 
 
 def output_budget(words: int) -> int:
-    # Reasoning models may count internal reasoning against max_tokens.
-    return min(FREEMODEL_OUTPUT_LIMIT, max(4096, 1000 + 4 * words))
+    # FreeModel recommends at least 2048 completion tokens for reasoning models.
+    # Smaller caps have been ending short rewrites before the model can finish.
+    return min(FREEMODEL_OUTPUT_LIMIT, max(2048, 512 + 12 * max(0, int(words))))
 
 
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"

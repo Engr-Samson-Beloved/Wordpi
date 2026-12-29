@@ -9,7 +9,7 @@ from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
-from . import config, llm, citations
+from . import billing, config, llm, citations
 from .pagination import _LISTING_HEADING_RE, _has_inline_caption, _is_caption, _title_page_end, apply_pagination
 
 
@@ -376,7 +376,7 @@ def _rewrite_chunks(chunks, system_prompt):
     return results
 
 
-def rewrite_document(document, system_prompt, *, force_rewrite=False):
+def rewrite_document(document, system_prompt, *, force_rewrite=False, warnings=None):
     document = _collapse_line_breaks(sanitize_footers(document))
     paras = [p for p in document.split("\n\n") if p.strip()]
     deduped = []
@@ -433,11 +433,24 @@ def rewrite_document(document, system_prompt, *, force_rewrite=False):
         (n, orig, None, None) for n, orig in original_map.items()
         if n in rewrites and _overlap(rewrites[n], orig) >= 0.7
     ]
-    for retry_attempt in range(2):
+    # A completed first pass is already usable. Run at most one extra pass to
+    # improve sentences that are still too close, and keep the best draft if
+    # the wallet or provider cannot fund/complete that optional refinement.
+    for retry_attempt in range(1):
         if not too_similar:
             break
         for retry_chunk in _chunk_sentences(too_similar):
-            rewrites.update(_rewrite_chunk(retry_chunk, system_prompt, retry=True))
+            try:
+                refined = _rewrite_chunk(retry_chunk, system_prompt, retry=True)
+            except Exception:
+                if warnings is None:
+                    raise
+                warnings.append(
+                    "The best completed draft is ready for review. An extra voice-difference pass "
+                    "could not finish, so check for any wording that still feels too close."
+                )
+                break
+            rewrites.update(refined)
         too_similar = [
             (n, original_map[n], None, None) for n, _, _, _ in too_similar
             if n in rewrites and _overlap(rewrites[n], original_map[n]) >= 0.7
@@ -693,7 +706,7 @@ def close_unclosed_fields(doc) -> None:
         end_para.append(r)
 
 
-def rewrite_docx(file_bytes: bytes, system_prompt: str) -> bytes:
+def rewrite_docx(file_bytes: bytes, system_prompt: str, *, warnings=None) -> bytes:
     doc = Document(io.BytesIO(file_bytes))
     original = list(doc.paragraphs)
 
@@ -749,7 +762,7 @@ def rewrite_docx(file_bytes: bytes, system_prompt: str) -> bytes:
     body_info = {i: f for _, i, f, _ in filtered}
     body_citations = {i: r for _, i, _, r in filtered}
 
-    rewritten_body = rewrite_document("\n\n".join(body_paras), system_prompt)
+    rewritten_body = rewrite_document("\n\n".join(body_paras), system_prompt, warnings=warnings)
     rewritten_paras = [p.strip() for p in rewritten_body.split("\n\n") if p.strip()]
 
     idx = 0

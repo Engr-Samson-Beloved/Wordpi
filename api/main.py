@@ -1,6 +1,7 @@
 import asyncio
 from hashlib import sha256
 import json
+import logging
 import os
 import time
 import uuid
@@ -21,6 +22,9 @@ from pydantic import BaseModel, Field, field_validator
 import ghostwriter
 from ghostwriter import billing, config, local_settings, review_memory, usage
 from .review import router as review_router
+
+_logger = logging.getLogger(__name__)
+_daily_refill_task = None
 
 app = FastAPI(
     title="WordPI API",
@@ -119,6 +123,16 @@ class WalletTopupInput(BaseModel):
         return value
 
 
+class AccountCredentialsInput(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("email")
+    @classmethod
+    def validate_account_email(cls, value):
+        return value.strip()
+
+
 def _require_local_origin(request: Request):
     origin = request.headers.get("origin")
     if origin and urlsplit(origin).netloc != request.url.netloc:
@@ -142,13 +156,30 @@ def billing_status(request: Request, response: Response):
         if created:
             billing.set_session_cookie(response, user_id, request)
         wallet_state = billing.wallet(user_id)
+        account_session_user = billing.account_session_user(request)
+        info["account"] = billing.account_for_user(
+            user_id, authenticated=account_session_user == user_id,
+        )
+        info["account"]["daily_refill"] = billing.daily_refill_status(user_id)
+        info["test_refill_enabled"] = (
+            account_session_user == user_id and billing.test_refill_enabled(user_id)
+        )
+        info["test_refill_ngn"] = (
+            billing.test_refill_amount_ngn(user_id) if info["test_refill_enabled"] else None
+        )
+        info["rewrite_models"] = billing.rewrite_model_options()
+        info["default_rewrite_model"] = billing.default_rewrite_model()
         info["wallet"] = {
             "balance_pi": wallet_state["balance_pi"],
+            "balance_units": wallet_state["balance_units"],
+            "reserved_units": wallet_state["reserved_units"],
+            "total_units": wallet_state["total_units"],
             "balance_ngn": wallet_state["balance_ngn"],
         }
         info["recent"] = [
             {
                 "kind": item["kind"],
+                "delta_units": item["delta_units"],
                 "delta_pi": (1 if item["delta_units"] >= 0 else -1) * float(
                     billing.pi_for_plan_units(abs(item["delta_units"]))
                 ),
@@ -160,9 +191,73 @@ def billing_status(request: Request, response: Response):
             for item in billing.recent_ledger(user_id, 12)
         ]
     else:
+        info["account"] = {"authenticated": False, "email": None, "account_id": None}
         info["wallet"] = {"balance_pi": 0, "balance_ngn": 0}
         info["recent"] = []
     return info
+
+
+@app.post("/account/register")
+def account_register(data: AccountCredentialsInput, request: Request, response: Response):
+    _require_same_origin(request)
+    if not billing.enabled():
+        raise HTTPException(status_code=503, detail=billing.public_status()["message"])
+    user_id, created = billing.session_user(request, create=True)
+    try:
+        result = billing.register_account(user_id, data.email, data.password)
+    except billing.AccountEmailTaken as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except billing.AccountAlreadyExists as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except billing.AccountProviderUnavailable as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except billing.AccountError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if result["token"]:
+        billing.set_account_session_cookie(response, result["token"], request)
+        response.delete_cookie("wordpi_wallet_session", path="/", secure=request.url.scheme == "https", httponly=True, samesite="lax")
+    elif created:
+        billing.set_session_cookie(response, user_id, request)
+    message = (
+        "Your current wallet is linked. Check your email for the Supabase confirmation, then sign in."
+        if result["account"]["pending_confirmation"]
+        else "Your current WordPI wallet is now linked to this account."
+    )
+    return {"account": result["account"], "message": message}
+
+
+@app.post("/account/login")
+def account_login(data: AccountCredentialsInput, request: Request, response: Response):
+    _require_same_origin(request)
+    if not billing.enabled():
+        raise HTTPException(status_code=503, detail=billing.public_status()["message"])
+    remote_key = request.client.host if request.client else "unknown"
+    try:
+        result = billing.login_account(
+            data.email, data.password, remote_key=remote_key,
+            current_wallet_id=billing.anonymous_wallet_user(request),
+        )
+    except billing.AccountRateLimited as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
+    except billing.AccountWalletConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except billing.AccountAuthenticationFailed as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
+    except billing.AccountProviderUnavailable as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except billing.AccountError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    billing.set_account_session_cookie(response, result["token"], request)
+    response.delete_cookie("wordpi_wallet_session", path="/", secure=request.url.scheme == "https", httponly=True, samesite="lax")
+    return {"account": result["account"], "message": "Signed in to your WordPI account."}
+
+
+@app.post("/account/logout")
+def account_logout(request: Request, response: Response):
+    _require_same_origin(request)
+    billing.revoke_account_session(request.cookies.get(billing.ACCOUNT_SESSION_COOKIE, ""))
+    billing.clear_session_cookies(response, request)
+    return {"signed_out": True}
 
 
 @app.post("/billing/topup")
@@ -170,7 +265,17 @@ def billing_topup(data: WalletTopupInput, request: Request, response: Response):
     _require_same_origin(request)
     if not billing.enabled():
         raise HTTPException(status_code=503, detail=billing.public_status()["message"])
-    user_id, created = billing.session_user(request, create=True)
+    user_id, _created = billing.session_user(request, create=False)
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Create a WordPI account or sign in before adding PI. Your current browser wallet will be linked when you create an account.",
+        )
+    if billing.account_session_user(request) != user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Create a WordPI account or sign in before adding PI. Your current browser wallet will be linked when you create an account.",
+        )
     public_url = os.getenv("WORDPI_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
     try:
         result = billing.initialize_payment(
@@ -182,10 +287,29 @@ def billing_topup(data: WalletTopupInput, request: Request, response: Response):
         raise HTTPException(status_code=400, detail=str(error)) from error
     except RuntimeError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
-    if created:
-        billing.set_session_cookie(response, user_id, request)
     result["credits_pi"] = float(billing.pi_for_plan_units(billing.units_for_ngn(data.amount_ngn)))
     return result
+
+
+@app.post("/billing/test-refill")
+def billing_test_refill(request: Request):
+    _require_same_origin(request)
+    if not billing.enabled():
+        raise HTTPException(status_code=503, detail=billing.public_status()["message"])
+    user_id, _created = billing.session_user(request, create=False)
+    if not user_id or billing.account_session_user(request) != user_id:
+        raise HTTPException(status_code=401, detail="Sign in to the WordPI test account before refilling.")
+    try:
+        result = billing.refill_test_wallet(user_id)
+    except billing.AccountError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    return {
+        "refilled": result["added_units"] > 0,
+        "added_units": result["added_units"],
+        "target_units": result["target_units"],
+        "target_ngn": result["target_ngn"],
+        "wallet": result["wallet"],
+    }
 
 
 @app.get("/billing/callback", include_in_schema=False)
@@ -219,9 +343,35 @@ async def korapay_webhook(request: Request):
 
 
 @app.on_event("startup")
-def recover_review_jobs():
+async def recover_review_jobs():
+    global _daily_refill_task
     local_settings.apply()
     review_memory.reset_interrupted()
+    await asyncio.to_thread(billing.apply_due_daily_refills)
+    if _daily_refill_task is None or _daily_refill_task.done():
+        _daily_refill_task = asyncio.create_task(_daily_refill_loop())
+
+
+async def _daily_refill_loop():
+    while True:
+        try:
+            await asyncio.to_thread(billing.apply_due_daily_refills)
+        except Exception:
+            _logger.exception("Scheduled WordPI wallet refill check failed")
+        await asyncio.sleep(60)
+
+
+@app.on_event("shutdown")
+async def stop_daily_refill_scheduler():
+    global _daily_refill_task
+    if _daily_refill_task is None:
+        return
+    _daily_refill_task.cancel()
+    try:
+        await _daily_refill_task
+    except asyncio.CancelledError:
+        pass
+    _daily_refill_task = None
 
 
 @app.get("/settings")
@@ -582,10 +732,12 @@ def _cleanup_jobs():
         usage.forget_job(jid)
 
 
-def _do_text_rewrite(draft: str, system_prompt: str, use_examples=False) -> str:
+def _do_text_rewrite(draft: str, system_prompt: str, use_examples=False, warnings=None) -> str:
     if use_examples:
         system_prompt = review_memory.augment_prompt(system_prompt, draft)
-    result = ghostwriter.rewrite.rewrite_document(draft, system_prompt, force_rewrite=True)
+    result = ghostwriter.rewrite.rewrite_document(
+        draft, system_prompt, force_rewrite=True, warnings=warnings
+    )
 
     output_dir = Path("data/rewritten")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -596,19 +748,19 @@ def _do_text_rewrite(draft: str, system_prompt: str, use_examples=False) -> str:
     return result
 
 
-def _do_file_rewrite(file_bytes: bytes, filename: str, system_prompt: str, use_examples=False) -> bytes:
+def _do_file_rewrite(file_bytes: bytes, filename: str, system_prompt: str, use_examples=False, warnings=None) -> bytes:
     suffix = Path(filename).suffix.lower()
 
     if suffix == ".docx":
         source = ghostwriter.parse.parse_docx(file_bytes)
         if use_examples:
             system_prompt = review_memory.augment_prompt(system_prompt, source)
-        result_bytes = ghostwriter.rewrite.rewrite_docx(file_bytes, system_prompt)
+        result_bytes = ghostwriter.rewrite.rewrite_docx(file_bytes, system_prompt, warnings=warnings)
     else:
         text = ghostwriter.parse.parse_pdf(file_bytes)
         if use_examples:
             system_prompt = review_memory.augment_prompt(system_prompt, text)
-        result = ghostwriter.rewrite.rewrite_document(text, system_prompt)
+        result = ghostwriter.rewrite.rewrite_document(text, system_prompt, warnings=warnings)
         result_bytes = ghostwriter.parse._make_docx_from_text(result)
 
     output_dir = Path("data/rewritten")
@@ -637,16 +789,17 @@ async def _run_job(job_id: str):
     job["status"] = "running"
 
     def _run_once():
+        warnings = job.setdefault("warnings", [])
         if job["kind"] == "text":
             return asyncio.to_thread(
-                _do_text_rewrite, job["draft"], job["system_prompt"], job["use_examples"]
+                _do_text_rewrite, job["draft"], job["system_prompt"], job["use_examples"], warnings
             )
         return asyncio.to_thread(
-            _do_file_rewrite, job["file_bytes"], job["filename"], job["system_prompt"], job["use_examples"]
+            _do_file_rewrite, job["file_bytes"], job["filename"], job["system_prompt"], job["use_examples"], warnings
         )
 
     try:
-        with billing.job_context(job.get("billing_user_id"), job_id):
+        with billing.job_context(job.get("billing_user_id"), job_id, job.get("model")):
             job["result"] = await _run_once()
         job["status"] = "done"
     except Exception as e:
@@ -665,6 +818,8 @@ def _job_usage(job):
         "calls": summary.get("calls", 0),
         "output_words": summary.get("output_words", 0),
         "unreported_calls": summary.get("unreported_calls", 0),
+        "pi_tokens_used": used_units,
+        "reserved_pi_tokens": billing.reserved_units_for_job(job["id"]) if paid else 0,
         "pi_used": used_pi,
         "cost_estimated": not paid or bool(summary.get("unreported_calls")),
         "charge_ngn": float(billing.ngn_per_pi() * billing.pi_for_plan_units(used_units)),
@@ -672,6 +827,9 @@ def _job_usage(job):
     if paid and job.get("billing_user_id"):
         wallet_state = billing.wallet(job["billing_user_id"])
         result["wallet_balance_pi"] = wallet_state["balance_pi"]
+        result["wallet_balance_units"] = wallet_state["balance_units"]
+        result["wallet_reserved_units"] = wallet_state["reserved_units"]
+        result["wallet_total_units"] = wallet_state["total_units"]
         result["wallet_balance_ngn"] = wallet_state["balance_ngn"]
     return result
 
@@ -686,6 +844,7 @@ def usage_today():
     used_units = charged_units if paid else plan_units
     return {
         "tracked": bool(groups), "day": day,
+        "pi_tokens_used": used_units,
         "pi_used": float(billing.pi_for_plan_units(used_units)),
         "ngn_value": float(billing.ngn_per_pi() * billing.pi_for_plan_units(used_units)),
         "words_generated": sum(group.get("output_words", 0) for group in groups.values()),
@@ -758,18 +917,21 @@ async def rewrite(
     ),
     prompt_suffix: str = Form("", max_length=4000),
     use_examples: bool = Form(False),
+    model: str | None = Form(None, max_length=160),
 ):
     if not file and not draft:
         raise HTTPException(status_code=400, detail="Provide either 'draft' text or a 'file' upload")
 
     billing_user_id = None
     created_session = False
+    default_model = billing.default_rewrite_model() if billing.enabled() else config.FREEMODEL_MODEL
+    selected_model = (model or default_model).strip()
     if billing.enabled():
         _require_same_origin(request)
-        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(config.FREEMODEL_MODEL):
+        if config.LLM_PROVIDER != "freemodel" or not billing.model_supported(selected_model):
             raise HTTPException(
                 status_code=503,
-                detail="Wallet rewrites use the configured FreeModel Gemini model. Select that model in the service configuration.",
+                detail="Choose a supported rewrite model from the workspace selector.",
             )
         billing_user_id, created_session = billing.session_user(request, create=True)
 
@@ -797,7 +959,7 @@ async def rewrite(
                     detail="Not a valid .docx file (is it an image or an HTML document renamed to .docx?)",
                 )
 
-        fingerprint = _job_fingerprint("file", file_bytes, system_prompt + str(use_examples), filename)
+        fingerprint = _job_fingerprint("file", file_bytes, system_prompt + str(use_examples) + selected_model, filename)
         existing = _active_job(fingerprint, billing_user_id)
         if existing:
             response = JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
@@ -811,7 +973,7 @@ async def rewrite(
     else:
         if not draft.strip():
             raise HTTPException(status_code=400, detail="draft must not be empty")
-        fingerprint = _job_fingerprint("text", draft, system_prompt + str(use_examples))
+        fingerprint = _job_fingerprint("text", draft, system_prompt + str(use_examples) + selected_model)
         existing = _active_job(fingerprint, billing_user_id)
         if existing:
             response = JSONResponse(status_code=202, content={"job_id": existing["id"], "status": "running"})
@@ -825,6 +987,7 @@ async def rewrite(
     job["fingerprint"] = fingerprint
     job["use_examples"] = use_examples
     job["billing_user_id"] = billing_user_id
+    job["model"] = selected_model
     asyncio.create_task(_run_job(job["id"]))
     response = JSONResponse(status_code=202, content={"job_id": job["id"], "status": "running"})
     if created_session:
@@ -858,12 +1021,16 @@ def rewrite_status(job_id: str, request: Request):
     usage_info = _job_usage(job)
     if job["status"] == "done":
         if job["kind"] == "text":
-            return {"job_id": job_id, "status": "done", "rewritten": job["result"], "usage": usage_info}
+            return {
+                "job_id": job_id, "status": "done", "rewritten": job["result"], "usage": usage_info,
+                "warning": " ".join(job.get("warnings", [])) or None,
+            }
         return {
             "job_id": job_id,
             "status": "done",
             "download_url": f"/rewrite/{job_id}/download",
             "usage": usage_info,
+            "warning": " ".join(job.get("warnings", [])) or None,
         }
     if job["status"] == "error":
         return {"job_id": job_id, "status": "error", "error": job["error"], "usage": usage_info}

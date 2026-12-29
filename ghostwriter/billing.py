@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -25,8 +25,49 @@ PLAN_UNITS_PER_PI = 1_000
 RETAIL_USD_PER_PACK = Decimal("11")
 MIN_TOPUP_NGN = 1_000
 SUPPORTED_MODEL_DEFAULT = "gemini-3.8-flash"
+MODEL_PLAN_TOKEN_RATES = {
+    "grok-4.7": (Decimal("1"), Decimal("1")),
+    "gemini-3.8-flash": (Decimal("8.4"), Decimal("42")),
+    "gemini-4-carbon": (Decimal("18"), Decimal("90")),
+}
+ACCOUNT_SESSION_COOKIE = "wordpi_account_session"
+ACCOUNT_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+ACCOUNT_PASSWORD_MIN_LENGTH = 12
 _session_user = ContextVar("wordpi_billing_user", default=None)
 _session_job = ContextVar("wordpi_billing_job", default=None)
+_session_model = ContextVar("wordpi_billing_model", default=None)
+
+
+class WalletInsufficientBalanceError(RuntimeError):
+    """The wallet cannot cover a request's conservative preflight reserve."""
+
+
+class AccountError(ValueError):
+    """A safe account operation error that can be shown to the account owner."""
+
+
+class AccountEmailTaken(AccountError):
+    pass
+
+
+class AccountAlreadyExists(AccountError):
+    pass
+
+
+class AccountAuthenticationFailed(AccountError):
+    pass
+
+
+class AccountWalletConflict(AccountError):
+    pass
+
+
+class AccountRateLimited(AccountError):
+    pass
+
+
+class AccountProviderUnavailable(AccountError):
+    pass
 
 
 def _decimal_env(name, default):
@@ -65,6 +106,83 @@ def enabled():
     )
 
 
+def supabase_configured():
+    project_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    api_key = (os.getenv("SUPABASE_ANON_KEY", "").strip()
+               or os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip())
+    try:
+        parsed = urlsplit(project_url)
+        return bool(api_key and parsed.scheme in ("https", "http") and parsed.netloc)
+    except ValueError:
+        return False
+
+
+def _supabase_auth_request(path, payload):
+    if not supabase_configured():
+        raise AccountProviderUnavailable(
+            "Supabase account sign-in is not configured. Add SUPABASE_URL and either SUPABASE_ANON_KEY or SUPABASE_PUBLISHABLE_KEY to .env, then restart WordPI."
+        )
+    project_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    api_key = (os.getenv("SUPABASE_ANON_KEY", "").strip()
+               or os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip())
+    request = Request(
+        project_url + "/auth/v1" + path,
+        data=json.dumps(payload).encode("utf8"),
+        headers={
+            "apikey": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": "WordPI/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=20) as response:
+            return json.loads(response.read().decode("utf8"))
+    except HTTPError as error:
+        try:
+            body = error.read(4096).decode("utf8", "replace")
+            data = json.loads(body)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            data = {}
+        message = ""
+        if isinstance(data, dict):
+            message = str(data.get("msg") or data.get("message") or data.get("error_description") or "")
+        if error.code in (400, 401, 422) and path.startswith("/token"):
+            raise AccountAuthenticationFailed("Email or password was not recognized, or the email still needs confirmation.") from error
+        if "already registered" in message.lower() or "already exists" in message.lower():
+            raise AccountEmailTaken("An account already uses that email address. Sign in instead.") from error
+        if path == "/signup" and error.code in (400, 422):
+            raise AccountError("Supabase rejected account creation. Check the password and Supabase Auth settings.") from error
+        raise AccountProviderUnavailable("Supabase could not complete the account request. Check the project URL and public key.") from error
+    except (URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise AccountProviderUnavailable("WordPI could not reach Supabase. Check the project URL and try again.") from error
+
+
+def _supabase_signup(email, password):
+    result = _supabase_auth_request("/signup", {"email": email, "password": password})
+    user = result.get("user") if isinstance(result, dict) and isinstance(result.get("user"), dict) else result
+    if not isinstance(user, dict) or not user.get("id"):
+        raise AccountProviderUnavailable("Supabase did not return an account ID. Check the Supabase Auth response.")
+    identities = user.get("identities")
+    if isinstance(identities, list) and not identities:
+        raise AccountEmailTaken("An account already uses that email address. Sign in instead.")
+    has_session = bool(
+        isinstance(result, dict)
+        and (result.get("session") or result.get("access_token"))
+    )
+    return {"supabase_user_id": str(user["id"]), "email": str(user.get("email") or email), "has_session": has_session}
+
+
+def _supabase_signin(email, password):
+    result = _supabase_auth_request(
+        "/token?grant_type=password", {"email": email, "password": password}
+    )
+    user = result.get("user") if isinstance(result, dict) else None
+    if not isinstance(user, dict) or not user.get("id"):
+        raise AccountAuthenticationFailed("Email or password was not recognized, or the email still needs confirmation.")
+    return {"supabase_user_id": str(user["id"]), "email": str(user.get("email") or email)}
+
+
 def shared_freemodel_key():
     """Return the server-owned provider key used for wallet-metered calls."""
     return os.getenv("WORDPI_FREEMODEL_API_KEY", "").strip()
@@ -74,14 +192,43 @@ def supported_model():
     return os.getenv("WORDPI_BILLING_MODEL", SUPPORTED_MODEL_DEFAULT).strip()
 
 
+def model_plan_token_rates(model):
+    model = str(model or "").strip().lower()
+    rates = MODEL_PLAN_TOKEN_RATES.get(model)
+    if rates:
+        return rates
+    if model and model == supported_model().lower():
+        return Decimal("8.4"), Decimal("42")
+    return None
+
+
 def model_supported(model):
-    return str(model or "").strip().lower() == supported_model().lower()
+    return model_plan_token_rates(model) is not None
+
+
+def default_rewrite_model():
+    preferred = "grok-4.7"
+    return preferred if model_supported(preferred) else supported_model()
+
+
+def rewrite_model_options():
+    configured = supported_model()
+    labels = {
+        "grok-4.7": "Fast · Grok 4.7 · 1× token rate",
+        "gemini-3.8-flash": "Balanced · Gemini 3.8 Flash · 8.4× / 42× tokens",
+        "gemini-4-carbon": "Max · Gemini 4 Carbon · 18× / 90× tokens",
+    }
+    models = [{"id": model, "label": label} for model, label in labels.items()]
+    if configured not in labels and model_supported(configured):
+        models.insert(0, {"id": configured, "label": "Configured · " + configured})
+    return models
 
 
 def public_status():
     is_enabled = enabled()
     return {
         "enabled": is_enabled,
+        "accounts_enabled": supabase_configured(),
         "currency": "NGN",
         "minimum_topup_ngn": MIN_TOPUP_NGN,
         "ngn_per_pi": float(ngn_per_pi()),
@@ -139,7 +286,46 @@ def _connect():
         );
         CREATE INDEX IF NOT EXISTS wallet_ledger_user_time ON wallet_ledger(user_id, created_at);
         CREATE INDEX IF NOT EXISTS wallet_ledger_job ON wallet_ledger(job_id);
+        CREATE TABLE IF NOT EXISTS accounts (
+            user_id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL UNIQUE,
+            email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            password_hash TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            supabase_user_id TEXT,
+            email_confirmed INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS account_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            last_seen_at REAL NOT NULL,
+            expires_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS account_sessions_user_time ON account_sessions(user_id, created_at);
+        CREATE TABLE IF NOT EXISTS account_login_attempts (
+            attempt_key TEXT PRIMARY KEY,
+            failures INTEGER NOT NULL,
+            window_started_at REAL NOT NULL,
+            locked_until REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS wallet_daily_allowances (
+            user_id TEXT PRIMARY KEY,
+            units INTEGER NOT NULL,
+            interval_seconds INTEGER NOT NULL,
+            next_refill_at REAL NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL
+        );
     """)
+    account_columns = {row["name"] for row in connection.execute("PRAGMA table_info(accounts)")}
+    if "supabase_user_id" not in account_columns:
+        connection.execute("ALTER TABLE accounts ADD COLUMN supabase_user_id TEXT")
+    if "email_confirmed" not in account_columns:
+        connection.execute("ALTER TABLE accounts ADD COLUMN email_confirmed INTEGER NOT NULL DEFAULT 0")
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS accounts_supabase_user_id ON accounts(supabase_user_id)"
+    )
     try:
         os.chmod(DB_PATH, 0o600)
     except OSError:
@@ -181,13 +367,320 @@ def _unsign(value):
     return user_id
 
 
-def session_user(request, *, create=False):
+def _account_token_hash(token):
+    return hashlib.sha256(str(token or "").encode("utf8")).hexdigest()
+
+
+def normalize_account_email(email):
+    value = str(email or "").strip().lower()
+    if len(value) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        raise AccountAuthenticationFailed("Enter a valid email address and password.")
+    return value
+
+
+def _validate_account_password(password):
+    password = str(password or "")
+    if len(password) < ACCOUNT_PASSWORD_MIN_LENGTH:
+        raise AccountError(f"Use a password with at least {ACCOUNT_PASSWORD_MIN_LENGTH} characters.")
+    if len(password) > 1024:
+        raise AccountError("That password is too long.")
+    return password
+
+
+def _new_account_id():
+    return "WP-" + secrets.token_hex(8).upper()
+
+
+def _new_account_session(connection, user_id):
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    connection.execute("DELETE FROM account_sessions WHERE expires_at<=?", (now,))
+    connection.execute(
+        "INSERT INTO account_sessions(token_hash, user_id, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+        (_account_token_hash(token), user_id, now, now, now + ACCOUNT_SESSION_TTL_SECONDS),
+    )
+    return token
+
+
+def _public_account_row(row, *, authenticated=False):
+    return {
+        "linked": bool(row),
+        "authenticated": bool(row and authenticated),
+        "pending_confirmation": bool(row and not row["email_confirmed"]),
+        "email": row["email"] if row else None,
+        "account_id": row["account_id"] if row else None,
+    }
+
+
+def account_for_user(user_id, *, authenticated=False):
+    if not user_id:
+        return _public_account_row(None)
+    with _connect() as connection:
+        row = connection.execute(
+            "SELECT email, account_id, email_confirmed FROM accounts WHERE user_id=?", (user_id,)
+        ).fetchone()
+    return _public_account_row(row, authenticated=authenticated)
+
+
+def _account_session_user(token):
+    if not token or len(token) > 128:
+        return None
+    now = time.time()
+    with _connect() as connection:
+        row = connection.execute(
+            "SELECT user_id FROM account_sessions WHERE token_hash=? AND expires_at>?",
+            (_account_token_hash(token), now),
+        ).fetchone()
+        if not row:
+            return None
+        user_id = row["user_id"]
+        connection.execute(
+            "UPDATE account_sessions SET last_seen_at=? WHERE token_hash=?",
+            (now, _account_token_hash(token)),
+        )
+    return user_id
+
+
+def account_session_user(request):
+    return _account_session_user(request.cookies.get(ACCOUNT_SESSION_COOKIE, ""))
+
+
+def _wallet_cookie_user(request):
     user_id = _unsign(request.cookies.get("wordpi_wallet_session", ""))
-    if user_id:
+    if not user_id:
+        return None
+    with _connect() as connection:
+        exists = connection.execute("SELECT 1 FROM wallets WHERE user_id=?", (user_id,)).fetchone()
+    return user_id if exists else None
+
+
+def anonymous_wallet_user(request):
+    """Return the current signed browser wallet, without creating one."""
+    return _wallet_cookie_user(request)
+
+
+def _wallet_has_pending_value(user_id, connection=None):
+    owns_connection = connection is None
+    connection = connection or _connect()
+    try:
+        row = connection.execute(
+            "SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)
+        ).fetchone()
+        if row and int(row["balance_units"]) > 0:
+            return True
+        pending_payment = connection.execute(
+            "SELECT 1 FROM payments WHERE user_id=? AND status IN ('initializing', 'pending') LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        pending_reservation = connection.execute(
+            "SELECT 1 FROM reservations WHERE user_id=? AND settled_units IS NULL LIMIT 1",
+            (user_id,),
+        ).fetchone()
+    finally:
+        if owns_connection:
+            connection.close()
+    return bool(pending_payment or pending_reservation)
+
+
+def _login_attempt_key(email, remote_key):
+    value = (str(remote_key or "")[:160] + "\0" + str(email or "")[:254]).encode("utf8")
+    return hmac.new(_secret(), b"wordpi-account-login\0" + value, hashlib.sha256).hexdigest()
+
+
+def _record_login_failure(connection, attempt_key, now):
+    row = connection.execute(
+        "SELECT failures, window_started_at FROM account_login_attempts WHERE attempt_key=?",
+        (attempt_key,),
+    ).fetchone()
+    if not row or now - float(row["window_started_at"]) > 900:
+        failures = 1
+        window_started_at = now
+    else:
+        failures = int(row["failures"]) + 1
+        window_started_at = float(row["window_started_at"])
+    locked_until = now + 900 if failures >= 5 else 0
+    connection.execute(
+        "INSERT INTO account_login_attempts(attempt_key, failures, window_started_at, locked_until) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(attempt_key) DO UPDATE SET failures=excluded.failures, window_started_at=excluded.window_started_at, locked_until=excluded.locked_until",
+        (attempt_key, failures, window_started_at, locked_until),
+    )
+
+
+def register_account(user_id, email, password):
+    email = normalize_account_email(email)
+    password = _validate_account_password(password)
+    if not supabase_configured():
+        raise AccountProviderUnavailable(
+            "Supabase account sign-in is not configured. Add the Supabase project URL and public anon or publishable key to .env, then restart WordPI."
+        )
+    with _connect() as connection:
+        wallet_exists = connection.execute("SELECT 1 FROM wallets WHERE user_id=?", (user_id,)).fetchone()
+        if not wallet_exists:
+            raise AccountError("The current wallet could not be found. Refresh the page and try again.")
+        wallet_account = connection.execute(
+            "SELECT supabase_user_id FROM accounts WHERE user_id=?", (user_id,)
+        ).fetchone()
+        if wallet_account and wallet_account["supabase_user_id"]:
+            raise AccountAlreadyExists("This wallet already has a WordPI account. Sign in instead.")
+        email_account = connection.execute(
+            "SELECT user_id FROM accounts WHERE email=? COLLATE NOCASE", (email,)
+        ).fetchone()
+        if email_account and email_account["user_id"] != user_id:
+            raise AccountEmailTaken("An account already uses that email address. Sign in instead.")
+    identity = _supabase_signup(email, password)
+    now = time.time()
+    with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM accounts WHERE user_id=?", (user_id,)).fetchone()
+        remote_row = connection.execute(
+            "SELECT user_id FROM accounts WHERE supabase_user_id=?", (identity["supabase_user_id"],)
+        ).fetchone()
+        email_row = connection.execute(
+            "SELECT user_id FROM accounts WHERE email=? COLLATE NOCASE", (email,)
+        ).fetchone()
+        if remote_row and remote_row["user_id"] != user_id:
+            connection.rollback()
+            raise AccountEmailTaken("That Supabase account is already linked to a WordPI wallet. Sign in instead.")
+        if email_row and email_row["user_id"] != user_id:
+            connection.rollback()
+            raise AccountEmailTaken("An account already uses that email address. Sign in instead.")
+        if row and row["supabase_user_id"] and row["supabase_user_id"] != identity["supabase_user_id"]:
+            connection.rollback()
+            raise AccountAlreadyExists("This wallet already has a WordPI account. Sign in instead.")
+        account_id = row["account_id"] if row else _new_account_id()
+        if row:
+            connection.execute(
+                "UPDATE accounts SET account_id=?, email=?, password_hash='', supabase_user_id=?, email_confirmed=? WHERE user_id=?",
+                (account_id, email, identity["supabase_user_id"], int(identity["has_session"]), user_id),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO accounts(user_id, account_id, email, password_hash, created_at, supabase_user_id, email_confirmed) "
+                "VALUES (?, ?, ?, '', ?, ?, ?)",
+                (user_id, account_id, email, now, identity["supabase_user_id"], int(identity["has_session"])),
+            )
+        token = _new_account_session(connection, user_id) if identity["has_session"] else None
+        connection.commit()
+    account = {
+        "linked": True,
+        "authenticated": bool(token),
+        "pending_confirmation": not bool(token),
+        "email": email,
+        "account_id": account_id,
+    }
+    return {"token": token, "account": account}
+
+
+def login_account(email, password, *, remote_key="", current_wallet_id=None):
+    try:
+        email = normalize_account_email(email)
+    except AccountAuthenticationFailed:
+        email = str(email or "").strip().lower()[:254]
+    password = str(password or "")
+    if len(password) > 1024:
+        raise AccountAuthenticationFailed("Email or password was not recognized, or the email still needs confirmation.")
+    if not supabase_configured():
+        raise AccountProviderUnavailable(
+            "Supabase account sign-in is not configured. Add the Supabase project URL and public anon or publishable key to .env, then restart WordPI."
+        )
+    attempt_key = _login_attempt_key(email, remote_key)
+    now = time.time()
+    with _connect() as connection:
+        attempt = connection.execute(
+            "SELECT locked_until FROM account_login_attempts WHERE attempt_key=?", (attempt_key,)
+        ).fetchone()
+        if attempt and float(attempt["locked_until"]) > now:
+            raise AccountRateLimited("Too many sign-in attempts. Wait 15 minutes, then try again.")
+    try:
+        identity = _supabase_signin(email, password)
+    except AccountAuthenticationFailed:
         with _connect() as connection:
-            exists = connection.execute("SELECT 1 FROM wallets WHERE user_id=?", (user_id,)).fetchone()
-        if exists:
-            return user_id, False
+            connection.execute("BEGIN IMMEDIATE")
+            _record_login_failure(connection, attempt_key, now)
+        raise
+    with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT user_id, account_id, email, supabase_user_id FROM accounts WHERE supabase_user_id=?",
+            (identity["supabase_user_id"],),
+        ).fetchone()
+        email_row = connection.execute(
+            "SELECT user_id, account_id, email, supabase_user_id FROM accounts WHERE email=? COLLATE NOCASE",
+            (email,),
+        ).fetchone()
+        if row:
+            target_user_id = row["user_id"]
+        elif email_row and not email_row["supabase_user_id"]:
+            target_user_id = email_row["user_id"]
+            row = email_row
+        elif email_row:
+            connection.rollback()
+            raise AccountAuthenticationFailed("Email or password was not recognized.")
+        elif current_wallet_id:
+            wallet_account = connection.execute(
+                "SELECT user_id, account_id, email, supabase_user_id FROM accounts WHERE user_id=?",
+                (current_wallet_id,),
+            ).fetchone()
+            if wallet_account and wallet_account["supabase_user_id"] != identity["supabase_user_id"]:
+                connection.rollback()
+                raise AccountWalletConflict(
+                    "This browser wallet is already linked to a different WordPI account. No balance was moved."
+                )
+            target_user_id = current_wallet_id
+            row = wallet_account
+        else:
+            target_user_id = secrets.token_hex(24)
+            connection.execute(
+                "INSERT INTO wallets(user_id, balance_units, created_at) VALUES (?, 0, ?)",
+                (target_user_id, now),
+            )
+        if current_wallet_id and current_wallet_id != target_user_id and _wallet_has_pending_value(current_wallet_id, connection):
+            connection.rollback()
+            raise AccountWalletConflict(
+                "This browser has a separate wallet with PI or a payment in progress. Sign in from a clean browser session, or finish that payment first. No balance was moved."
+            )
+        if row:
+            account_id = row["account_id"]
+            connection.execute(
+                "UPDATE accounts SET email=?, password_hash='', supabase_user_id=?, email_confirmed=1 WHERE user_id=?",
+                (email, identity["supabase_user_id"], target_user_id),
+            )
+        else:
+            account_id = _new_account_id()
+            try:
+                connection.execute(
+                    "INSERT INTO accounts(user_id, account_id, email, password_hash, created_at, supabase_user_id, email_confirmed) "
+                    "VALUES (?, ?, ?, '', ?, ?, 1)",
+                    (target_user_id, account_id, email, now, identity["supabase_user_id"]),
+                )
+            except sqlite3.IntegrityError as error:
+                connection.rollback()
+                raise AccountEmailTaken("That email is already linked to another WordPI wallet.") from error
+        connection.execute("DELETE FROM account_login_attempts WHERE attempt_key=?", (attempt_key,))
+        token = _new_account_session(connection, target_user_id)
+        connection.commit()
+    return {"token": token, "account": {
+        "linked": True,
+        "authenticated": True,
+        "pending_confirmation": False,
+        "email": email,
+        "account_id": account_id,
+    }}
+
+
+def revoke_account_session(token):
+    if token:
+        with _connect() as connection:
+            connection.execute("DELETE FROM account_sessions WHERE token_hash=?", (_account_token_hash(token),))
+
+
+def session_user(request, *, create=False):
+    account_user_id = _account_session_user(request.cookies.get(ACCOUNT_SESSION_COOKIE, ""))
+    if account_user_id:
+        return account_user_id, False
+    user_id = _wallet_cookie_user(request)
+    if user_id:
+        return user_id, False
     if not create:
         return None, False
     user_id = secrets.token_hex(24)
@@ -206,16 +699,206 @@ def set_session_cookie(response, user_id, request):
     )
 
 
+def set_account_session_cookie(response, token, request):
+    response.set_cookie(
+        ACCOUNT_SESSION_COOKIE, token, max_age=ACCOUNT_SESSION_TTL_SECONDS,
+        httponly=True, secure=request.url.scheme == "https", samesite="lax", path="/",
+    )
+
+
+def clear_session_cookies(response, request):
+    secure = request.url.scheme == "https"
+    for name in (ACCOUNT_SESSION_COOKIE, "wordpi_wallet_session"):
+        response.set_cookie(name, "", max_age=0, expires=0, httponly=True, secure=secure, samesite="lax", path="/")
+
+
 def wallet(user_id):
     _release_stale_reservations(user_id)
+    _apply_due_daily_refill(user_id)
     with _connect() as connection:
         row = connection.execute("SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)).fetchone()
+        reserved_row = connection.execute(
+            "SELECT COALESCE(SUM(reserved_units), 0) AS units FROM reservations "
+            "WHERE user_id=? AND settled_units IS NULL", (user_id,)
+        ).fetchone()
     units = int(row["balance_units"]) if row else 0
+    reserved_units = int(reserved_row["units"] or 0) if reserved_row else 0
     return {
         "balance_units": units,
+        "reserved_units": reserved_units,
+        "total_units": units + reserved_units,
         "balance_pi": float(pi_for_plan_units(units)),
         "balance_ngn": float(Decimal(units) * price_per_plan_unit()),
     }
+
+
+def configure_daily_refill(user_id, units, *, interval_seconds=86_400, starts_at=None):
+    units = int(units)
+    interval_seconds = int(interval_seconds)
+    if units <= 0 or interval_seconds <= 0:
+        raise ValueError("Daily wallet allowance and interval must be positive.")
+    now = time.time()
+    next_refill_at = float(starts_at) if starts_at is not None else now + interval_seconds
+    with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if not connection.execute("SELECT 1 FROM wallets WHERE user_id=?", (user_id,)).fetchone():
+            connection.rollback()
+            raise ValueError("The wallet for this daily allowance could not be found.")
+        connection.execute(
+            "INSERT INTO wallet_daily_allowances(user_id, units, interval_seconds, next_refill_at, active, created_at) "
+            "VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(user_id) DO UPDATE SET units=excluded.units, "
+            "interval_seconds=excluded.interval_seconds, next_refill_at=excluded.next_refill_at, active=1",
+            (user_id, units, interval_seconds, next_refill_at, now),
+        )
+        connection.commit()
+
+
+def daily_refill_status(user_id):
+    with _connect() as connection:
+        row = connection.execute(
+            "SELECT units, interval_seconds, next_refill_at FROM wallet_daily_allowances WHERE user_id=? AND active=1",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "units": int(row["units"]),
+        "tokens": int(row["units"]),
+        "amount_ngn": float(Decimal(int(row["units"])) * price_per_plan_unit()),
+        "interval_seconds": int(row["interval_seconds"]),
+        "next_refill_at": float(row["next_refill_at"]),
+    }
+
+
+def _test_refill_target(user_id):
+    enabled_flag = os.getenv("WORDPI_TEST_REFILL_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+    target_email = os.getenv("WORDPI_TEST_REFILL_EMAIL", "").strip().lower()
+    try:
+        target_ngn = Decimal(os.getenv("WORDPI_TEST_REFILL_NGN", "10000"))
+        target_units = units_for_ngn(target_ngn)
+    except (TypeError, ValueError):
+        return None
+    if not enabled_flag or not target_email or target_ngn <= 0 or target_units <= 0:
+        return None
+    with _connect() as connection:
+        row = connection.execute(
+            "SELECT email FROM accounts WHERE user_id=?", (user_id,)
+        ).fetchone()
+    allowance = daily_refill_status(user_id)
+    if (row and row["email"].strip().lower() == target_email
+            and allowance.get("enabled") and allowance.get("units") == target_units):
+        return target_units
+    return None
+
+
+def test_refill_enabled(user_id):
+    return _test_refill_target(user_id) is not None
+
+
+def test_refill_amount_ngn(user_id):
+    if _test_refill_target(user_id) is None:
+        return None
+    return float(Decimal(os.getenv("WORDPI_TEST_REFILL_NGN", "10000")))
+
+
+def refill_test_wallet(user_id):
+    """Top this explicitly configured local test account up to its daily allowance."""
+    target_units = _test_refill_target(user_id)
+    if target_units is None:
+        raise AccountError("On-demand test refill is not enabled for this account.")
+    target_ngn = test_refill_amount_ngn(user_id)
+    now = time.time()
+    with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        pending = connection.execute(
+            "SELECT 1 FROM reservations WHERE user_id=? AND settled_units IS NULL LIMIT 1", (user_id,)
+        ).fetchone()
+        if pending:
+            connection.rollback()
+            raise AccountError("Wait for the current rewrite to finish before refilling the test balance.")
+        row = connection.execute(
+            "SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)
+        ).fetchone()
+        if not row:
+            connection.rollback()
+            raise AccountError("The wallet for this test account could not be found.")
+        delta_units = max(0, target_units - int(row["balance_units"]))
+        if delta_units:
+            connection.execute(
+                "UPDATE wallets SET balance_units=balance_units+? WHERE user_id=?", (delta_units, user_id)
+            )
+            connection.execute(
+                "INSERT INTO wallet_ledger(id, user_id, kind, delta_units, reference, created_at) "
+                "VALUES (?, ?, 'test_refill', ?, ?, ?)",
+                (uuid.uuid4().hex, user_id, delta_units, "test-refill:" + uuid.uuid4().hex, now),
+            )
+        connection.commit()
+    return {
+        "added_units": delta_units,
+        "target_units": target_units,
+        "target_ngn": target_ngn,
+        "wallet": wallet(user_id),
+    }
+
+
+def apply_due_daily_refills():
+    now = time.time()
+    with _connect() as connection:
+        rows = connection.execute(
+            "SELECT user_id FROM wallet_daily_allowances WHERE active=1 AND next_refill_at<=?",
+            (now,),
+        ).fetchall()
+    applied = 0
+    for row in rows:
+        _apply_due_daily_refill(row["user_id"])
+        applied += 1
+    return applied
+
+
+def _apply_due_daily_refill(user_id):
+    now = time.time()
+    with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        allowance = connection.execute(
+            "SELECT units, interval_seconds, next_refill_at FROM wallet_daily_allowances WHERE user_id=? AND active=1",
+            (user_id,),
+        ).fetchone()
+        if not allowance or float(allowance["next_refill_at"]) > now:
+            connection.commit()
+            return 0
+        pending = connection.execute(
+            "SELECT 1 FROM reservations WHERE user_id=? AND settled_units IS NULL LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if pending:
+            connection.commit()
+            return 0
+        wallet_row = connection.execute(
+            "SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)
+        ).fetchone()
+        if not wallet_row:
+            connection.rollback()
+            return 0
+        allowance_units = int(allowance["units"])
+        delta_units = max(0, allowance_units - int(wallet_row["balance_units"]))
+        if delta_units:
+            connection.execute(
+                "UPDATE wallets SET balance_units=balance_units+? WHERE user_id=?",
+                (delta_units, user_id),
+            )
+            connection.execute(
+                "INSERT INTO wallet_ledger(id, user_id, kind, delta_units, reference, created_at) "
+                "VALUES (?, ?, 'refill', ?, ?, ?)",
+                (uuid.uuid4().hex, user_id, delta_units,
+                 f"daily-refill:{user_id}:{float(allowance['next_refill_at']):.9f}", now),
+            )
+        connection.execute(
+            "UPDATE wallet_daily_allowances SET next_refill_at=? WHERE user_id=?",
+            (now + int(allowance["interval_seconds"]), user_id),
+        )
+        connection.commit()
+    return delta_units
 
 
 def _release_stale_reservations(user_id, *, age_seconds=600):
@@ -385,8 +1068,9 @@ def verify_webhook(data, signature):
 
 
 def calculate_plan_units(model, provider_usage):
-    """Translate FreeModel's Gemini 3.8 Flash usage weights to plan-token units."""
-    if not model_supported(model) or not isinstance(provider_usage, dict):
+    """Translate provider usage into FreeModel plan tokens for the chosen model."""
+    rates = model_plan_token_rates(model)
+    if rates is None or not isinstance(provider_usage, dict):
         return None
     def count(value):
         return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
@@ -394,21 +1078,43 @@ def calculate_plan_units(model, provider_usage):
     output_tokens = count(provider_usage.get("completion_tokens", provider_usage.get("output_tokens")))
     details = provider_usage.get("completion_tokens_details") or provider_usage.get("output_tokens_details") or {}
     reasoning_tokens = count(details.get("reasoning_tokens")) if isinstance(details, dict) else 0
-    weighted = Decimal(input_tokens) + Decimal(output_tokens) * Decimal("5") + Decimal(reasoning_tokens) * Decimal("2.5")
-    return int((weighted * Decimal("8.4")).to_integral_value(rounding=ROUND_CEILING))
+    input_rate, output_rate = rates
+    units = (
+        Decimal(input_tokens) * input_rate
+        + Decimal(output_tokens) * output_rate
+        + Decimal(reasoning_tokens) * output_rate / Decimal("2")
+    )
+    return int(units.to_integral_value(rounding=ROUND_CEILING))
 
 
 def estimate_plan_units(model, input_chars, output_chars):
-    if not model_supported(model):
+    rates = model_plan_token_rates(model)
+    if rates is None:
         return None
     input_tokens = (Decimal(max(0, int(input_chars))) / Decimal("3.5")).to_integral_value(rounding=ROUND_CEILING)
     output_tokens = (Decimal(max(0, int(output_chars))) / Decimal("3.5")).to_integral_value(rounding=ROUND_CEILING)
-    weighted = input_tokens + output_tokens * Decimal("5")
-    return int((weighted * Decimal("8.4")).to_integral_value(rounding=ROUND_CEILING))
+    input_rate, output_rate = rates
+    units = input_tokens * input_rate + output_tokens * output_rate * Decimal("1.5")
+    return int(units.to_integral_value(rounding=ROUND_CEILING))
 
 
 def request_context():
     return _session_user.get(), _session_job.get()
+
+
+def request_model(default_model=None):
+    return _session_model.get() or default_model or supported_model()
+
+
+def reserved_units_for_job(job_id):
+    if not job_id:
+        return 0
+    with _connect() as connection:
+        row = connection.execute(
+            "SELECT COALESCE(SUM(reserved_units), 0) AS units FROM reservations "
+            "WHERE job_id=? AND settled_units IS NULL", (job_id,)
+        ).fetchone()
+    return int(row["units"] or 0) if row else 0
 
 
 def job_owner(job_id):
@@ -418,9 +1124,10 @@ def job_owner(job_id):
 
 
 @contextmanager
-def job_context(user_id, job_id):
+def job_context(user_id, job_id, model=None):
     user_token = _session_user.set(user_id)
     job_token = _session_job.set(job_id)
+    model_token = _session_model.set(model)
     if user_id:
         with _connect() as connection:
             connection.execute(
@@ -430,6 +1137,7 @@ def job_context(user_id, job_id):
     try:
         yield
     finally:
+        _session_model.reset(model_token)
         _session_job.reset(job_token)
         _session_user.reset(user_token)
 
@@ -438,11 +1146,16 @@ def reserve_request(user_id, job_id, model, input_chars, max_output_tokens):
     if not user_id:
         return None
     if not enabled() or not model_supported(model):
-        raise RuntimeError("Prepaid wallet generation is available only with the configured FreeModel Gemini model.")
+        raise RuntimeError("Prepaid wallet generation is available only with a supported FreeModel model.")
     _release_stale_reservations(user_id)
-    input_bound = Decimal(max(0, int(input_chars))) / Decimal("2.5")
-    output_bound = Decimal(max(0, int(max_output_tokens))) * Decimal("7.5")
-    reserve_units = int(((input_bound + output_bound) * Decimal("8.4")).to_integral_value(rounding=ROUND_CEILING))
+    _apply_due_daily_refill(user_id)
+    input_rate, output_rate = model_plan_token_rates(model)
+    chars_per_token = Decimal("3.0") if model == "grok-4.7" else Decimal("2.5")
+    output_safety_factor = Decimal("1.1") if model == "grok-4.7" else Decimal("1.5")
+    input_bound = (Decimal(max(0, int(input_chars))) / chars_per_token).to_integral_value(rounding=ROUND_CEILING)
+    output_bound = Decimal(max(0, int(max_output_tokens)))
+    reserve_estimate = input_bound * input_rate + output_bound * output_rate * output_safety_factor
+    reserve_units = int(reserve_estimate.to_integral_value(rounding=ROUND_CEILING))
     reserve_units = max(1, reserve_units)
     reservation_id = uuid.uuid4().hex
     with _connect() as connection:
@@ -451,8 +1164,10 @@ def reserve_request(user_id, job_id, model, input_chars, max_output_tokens):
         balance = int(row["balance_units"]) if row else 0
         if balance < reserve_units:
             connection.rollback()
-            raise RuntimeError(
-                "Your WordPI wallet balance is too low to start this request. Add funds or use a shorter passage."
+            raise WalletInsufficientBalanceError(
+                f"This request needs a safety reserve of {reserve_units:,} PI tokens, but your balance is "
+                f"{balance:,} PI tokens. The request was not sent and no PI tokens were deducted. "
+                "Choose a lower-cost model or shorten this section."
             )
         connection.execute("UPDATE wallets SET balance_units=balance_units-? WHERE user_id=?", (reserve_units, user_id))
         connection.execute(
@@ -502,13 +1217,14 @@ def settle_request(reservation_id, provider_usage, *, response_received, estimat
                  details.get("reasoning_tokens") if isinstance(details, dict) else None, time.time()),
             )
         connection.commit()
+    _apply_due_daily_refill(reservation["user_id"])
     return actual
 
 
 def recent_ledger(user_id, limit=30):
     with _connect() as connection:
         rows = connection.execute(
-            "SELECT kind, delta_units, created_at, job_id FROM wallet_ledger WHERE user_id=? AND kind IN ('topup', 'usage') ORDER BY created_at DESC LIMIT ?",
+            "SELECT kind, delta_units, created_at, job_id FROM wallet_ledger WHERE user_id=? AND kind IN ('topup', 'usage', 'grant', 'refill', 'test_refill') ORDER BY created_at DESC LIMIT ?",
             (user_id, limit),
         ).fetchall()
     return [dict(row) for row in rows]
