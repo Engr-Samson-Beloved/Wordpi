@@ -26,9 +26,9 @@ RETAIL_USD_PER_PACK = Decimal("11")
 MIN_TOPUP_NGN = 1_000
 SUPPORTED_MODEL_DEFAULT = "gemini-3.8-flash"
 MODEL_PLAN_TOKEN_RATES = {
-    "gpt-6-luna": (Decimal("1"), Decimal("4")),
-    "gemini-3.8-flash": (Decimal("8.4"), Decimal("42")),
-    "gemini-4-carbon": (Decimal("18"), Decimal("90")),
+    "gpt-6-luna": (Decimal("1"), Decimal("1")),
+    "gemini-3.8-flash": (Decimal("2"), Decimal("2")),
+    "gemini-4-carbon": (Decimal("2"), Decimal("2")),
 }
 ACCOUNT_SESSION_COOKIE = "wordpi_account_session"
 ACCOUNT_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -216,9 +216,9 @@ def default_rewrite_model():
 def rewrite_model_options():
     configured = supported_model()
     labels = {
-        "gpt-6-luna": "Luna · GPT-6 Luna · 1× input / 4× output",
-        "gemini-3.8-flash": "Balanced · Gemini 3.8 Flash · 8.4× / 42× tokens",
-        "gemini-4-carbon": "Max · Gemini 4 Carbon · 18× / 90× tokens",
+        "gpt-6-luna": "Luna · GPT-6 Luna · 1× burn",
+        "gemini-3.8-flash": "Gemini 3.8 Flash · 2× burn",
+        "gemini-4-carbon": "Gemini 4 Carbon · 2× burn",
     }
     models = [{"id": model, "label": label} for model, label in labels.items()]
     if configured not in labels and model_supported(configured):
@@ -1070,7 +1070,7 @@ def verify_webhook(data, signature):
 
 
 def calculate_plan_units(model, provider_usage):
-    """Translate provider usage into FreeModel plan tokens for the chosen model."""
+    """Translate provider usage into WordPI weighted PI-token units for the chosen model."""
     rates = model_plan_token_rates(model)
     if rates is None or not isinstance(provider_usage, dict):
         return None
@@ -1081,10 +1081,11 @@ def calculate_plan_units(model, provider_usage):
     details = provider_usage.get("completion_tokens_details") or provider_usage.get("output_tokens_details") or {}
     reasoning_tokens = count(details.get("reasoning_tokens")) if isinstance(details, dict) else 0
     input_rate, output_rate = rates
+    reasoning_rate = input_rate if input_rate == output_rate else output_rate / Decimal("2")
     units = (
         Decimal(input_tokens) * input_rate
         + Decimal(output_tokens) * output_rate
-        + Decimal(reasoning_tokens) * output_rate / Decimal("2")
+        + Decimal(reasoning_tokens) * reasoning_rate
     )
     return int(units.to_integral_value(rounding=ROUND_CEILING))
 
@@ -1096,7 +1097,7 @@ def estimate_plan_units(model, input_chars, output_chars):
     input_tokens = (Decimal(max(0, int(input_chars))) / Decimal("3.5")).to_integral_value(rounding=ROUND_CEILING)
     output_tokens = (Decimal(max(0, int(output_chars))) / Decimal("3.5")).to_integral_value(rounding=ROUND_CEILING)
     input_rate, output_rate = rates
-    units = input_tokens * input_rate + output_tokens * output_rate * Decimal("1.5")
+    units = input_tokens * input_rate + output_tokens * output_rate
     return int(units.to_integral_value(rounding=ROUND_CEILING))
 
 

@@ -40,8 +40,10 @@
 
   function showRewriteModels(status) {
     const picker = byId('rewrite-model-picker');
-    const select = byId('rewrite-model-select');
-    if (!picker || !select) return;
+    const trigger = byId('rewrite-model-trigger');
+    const current = byId('rewrite-model-current');
+    const menu = byId('rewrite-model-menu');
+    if (!picker || !trigger || !current || !menu) return;
     const models = Array.isArray(status?.rewrite_models) ? status.rewrite_models : [];
     picker.hidden = !status?.enabled || !models.length;
     if (picker.hidden) return;
@@ -53,15 +55,42 @@
     const selectedModel = models.some(model => model.id === preferred)
       ? preferred : models.some(model => model.id === status.default_rewrite_model)
         ? status.default_rewrite_model : models[0].id;
-    select.replaceChildren(...models.map(model => {
-      const option = document.createElement('option');
-      option.value = model.id;
+    const menuWasOpen = !menu.hidden;
+    const selected = models.find(model => model.id === selectedModel) || models[0];
+    current.textContent = selected.label || selected.id;
+    trigger.title = 'Choose a rewrite model. Luna burns PI tokens at 1× and Gemini at 2×.';
+    menu.replaceChildren(...models.map(model => {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.className = 'rewrite-model-option';
+      option.setAttribute('role', 'menuitemradio');
+      option.setAttribute('aria-checked', String(model.id === selectedModel));
+      option.dataset.modelId = model.id;
       option.textContent = model.label || model.id;
       return option;
     }));
-    select.value = selectedModel;
-    select.title = 'These are FreeModel plan-token costs, not a speed multiplier. GPT-6 Luna uses 1× input and 4× output. Gemini 4 Carbon uses 18× input and 90× output.';
+    menu.hidden = !menuWasOpen;
+    trigger.setAttribute('aria-expanded', String(menuWasOpen));
     state.rewriteModel = selectedModel;
+  }
+
+  function closeRewriteModelMenu(restoreFocus = false) {
+    const menu = byId('rewrite-model-menu');
+    const trigger = byId('rewrite-model-trigger');
+    if (!menu || !trigger) return;
+    menu.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) trigger.focus();
+  }
+
+  function selectRewriteModel(modelId) {
+    const available = state.billing?.rewrite_models || [];
+    if (!available.some(model => model.id === modelId)) return;
+    state.rewriteModel = modelId;
+    const accountId = state.billing?.account?.account_id || 'browser';
+    try { localStorage.setItem('wordpi-rewrite-model:' + accountId, modelId); } catch (_) {}
+    showRewriteModels(state.billing);
+    closeRewriteModelMenu(true);
   }
 
   async function refreshWallet() {
@@ -2615,10 +2644,41 @@
 
   async function initialize() {
     byId('usage-button').addEventListener('click', refreshUsage);
-    byId('rewrite-model-select').addEventListener('change', event => {
-      state.rewriteModel = event.currentTarget.value;
-      const accountId = state.billing?.account?.account_id || 'browser';
-      try { localStorage.setItem('wordpi-rewrite-model:' + accountId, state.rewriteModel); } catch (_) {}
+    const modelPicker = byId('rewrite-model-picker');
+    const modelTrigger = byId('rewrite-model-trigger');
+    const modelMenu = byId('rewrite-model-menu');
+    modelTrigger.addEventListener('click', () => {
+      const shouldOpen = modelMenu.hidden;
+      modelMenu.hidden = !shouldOpen;
+      modelTrigger.setAttribute('aria-expanded', String(shouldOpen));
+      if (shouldOpen) modelMenu.querySelector('[aria-checked="true"]')?.focus();
+    });
+    modelMenu.addEventListener('click', event => {
+      const option = event.target.closest('.rewrite-model-option');
+      if (option) selectRewriteModel(option.dataset.modelId);
+    });
+    modelMenu.addEventListener('keydown', event => {
+      const options = Array.from(modelMenu.querySelectorAll('.rewrite-model-option'));
+      const currentIndex = options.indexOf(document.activeElement);
+      if (!options.length) return;
+      let nextIndex = currentIndex;
+      if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1 + options.length) % options.length;
+      else if (event.key === 'ArrowUp') nextIndex = (currentIndex - 1 + options.length) % options.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = options.length - 1;
+      else if (event.key === 'Escape') {
+        event.preventDefault();
+        closeRewriteModelMenu(true);
+        return;
+      } else return;
+      event.preventDefault();
+      options[nextIndex]?.focus();
+    });
+    document.addEventListener('click', event => {
+      if (modelPicker && !modelPicker.contains(event.target)) closeRewriteModelMenu();
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && modelMenu && !modelMenu.hidden) closeRewriteModelMenu(true);
     });
     window.setInterval(() => {
       if (!document.hidden && state.billing?.enabled) refreshWallet();

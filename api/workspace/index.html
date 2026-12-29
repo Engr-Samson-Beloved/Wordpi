@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f6f8f5">
   <title>WordPI · Review workspace</title>
-  <link rel="stylesheet" href="/workspace/workspace.css?v=20261230-walletfix1">
+  <link rel="stylesheet" href="/workspace/workspace.css?v=20261230-modelmenu2x1">
   <script defer src="/workspace/vendor/jszip.min.js"></script>
   <script defer src="/workspace/vendor/docx-preview.min.js"></script>
-  <script defer src="/workspace/workspace.js?v=20261230-lunamodel1"></script>
+  <script defer src="/workspace/workspace.js?v=20261230-modelmenu2x1"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -56,10 +56,12 @@
       <header class="topbar">
         <div class="breadcrumbs"><span>Workspace</span><svg><use href="#i-chevron"/></svg><strong id="view-label">Review</strong></div>
         <div class="top-actions">
-          <label class="rewrite-model-picker" id="rewrite-model-picker" hidden>
-            <span class="visually-hidden">Rewrite model</span>
-            <select id="rewrite-model-select" aria-label="Rewrite model"></select>
-          </label>
+          <div class="rewrite-model-picker" id="rewrite-model-picker" hidden>
+            <button class="button secondary rewrite-model-trigger" id="rewrite-model-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-model-menu">
+              <span id="rewrite-model-current">Luna · 1×</span><span class="rewrite-model-chevron" aria-hidden="true">▾</span>
+            </button>
+            <div class="rewrite-model-menu" id="rewrite-model-menu" role="menu" aria-label="Choose rewrite model" hidden></div>
+          </div>
           <button class="button secondary" id="wallet-button" title="Prepaid WordPI rewrite wallet">Wallet · checking</button>
           <button class="button secondary" id="copy-document-button"><svg><use href="#i-copy"/></svg>Copy document</button>
           <button class="button primary" id="upload-button"><svg><use href="#i-upload"/></svg>Upload document</button>
