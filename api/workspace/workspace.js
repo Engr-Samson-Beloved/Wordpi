@@ -1764,11 +1764,19 @@
     const intro = document.createElement('p');
     intro.className = 'wallet-intro';
     intro.textContent = status.enabled
-      ? (status.account?.authenticated
-          ? 'Your PI balance is linked to your WordPI account and follows your account when you sign in again. Each rewrite shows its words, PI used, and Naira value.'
-          : 'Your current PI balance is saved in this browser. Create a WordPI account to link it to a stable account ID and keep access when you sign in again.')
+      ? (status.database_shared
+          ? (status.account?.authenticated
+              ? 'Your PI balance is linked to your WordPI account and follows your account when you sign in again. Each rewrite shows its words, PI used, and Naira value.'
+              : 'Your current PI balance is saved in this browser. Create a WordPI account to link it to a stable account ID and keep access when you sign in again.')
+          : 'This app instance uses its own wallet database. Sign-in can identify your account here, while the wallet stays separate until this and the other WordPI environment use the same database.')
       : 'Wallet top-ups are not available yet. You can still track estimated PI and Naira usage after rewrites. No balance is deducted.';
     content.append(intro);
+    if (status.enabled && !status.database_shared) {
+      const storageNote = document.createElement('p');
+      storageNote.className = 'wallet-account-required';
+      storageNote.textContent = 'To share your WordPI ID and balance between local and deployed WordPI, configure WORDPI_DATABASE_URL with the same Supabase Postgres database in both environments.';
+      content.append(storageNote);
+    }
     if (!status.enabled) {
       const rateNote = document.createElement('p');
       rateNote.className = 'wallet-rate-note';

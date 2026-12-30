@@ -155,6 +155,7 @@ WORDPI_PUBLIC_URL=https://your-wordpi-domain.example
 WORDPI_USD_NGN_RATE=1397.46
 WORDPI_BILLING_MODEL=gemini-3.8-flash
 WORDPI_SESSION_SECRET=use-a-long-random-secret
+WORDPI_DATABASE_URL=postgresql://postgres.PROJECT_REF:DB_PASSWORD@POOLER_HOST:5432/postgres?sslmode=require
 ```
 
 The server must use HTTPS in a public deployment. The dedicated `WORDPI_FREEMODEL_API_KEY` is used for prepaid calls and is never returned to the browser. Customer top-ups are credited only after server-side Korapay transaction verification. The signed webhook is configured as `https://your-wordpi-domain.example/billing/korapay/webhook`. Minimum top-up is ₦1,000. Credits follow the selected WordPI price of $11 per 30 million FreeModel plan units. Korapay's merchant-borne transaction fees reduce WordPI's proceeds and do not increase the user's credited amount.
@@ -171,7 +172,23 @@ SUPABASE_ANON_KEY=your-anon-or-publishable-key
 # Alternatively, set SUPABASE_PUBLISHABLE_KEY instead of SUPABASE_ANON_KEY.
 ```
 
-Use the anon or publishable key here. Do not put a Supabase service-role or secret key in the browser. Supabase email confirmation follows the project Auth settings. If confirmation is enabled, a new user confirms the email first, then signs in to establish the WordPI session. WordPI account sessions last up to 30 days. Password reset is not wired into the app yet. Wallets, account-to-wallet mappings, and WordPI sessions live in `data/billing.sqlite3`, so back up that file and the session secret together and use persistent storage for a deployed service. The Supabase Auth user is remote, while wallet balances remain in the WordPI SQLite database.
+Use the anon or publishable key for Supabase Auth. `WORDPI_DATABASE_URL` is a separate server-only Postgres connection string. Use the same database URL for local WordPI and Pxxl when you want one account ID and wallet everywhere. Keep it out of browser settings and source control. For Pxxl, use the Supabase Session pooler URI if the container needs IPv4 access, and include `sslmode=require`. Set the same persistent, high-entropy `WORDPI_SESSION_SECRET` in both environments so anonymous wallet cookies work across app instances. Signed-in account sessions are stored in the shared database.
+
+Supabase email confirmation follows the project Auth settings. If confirmation is enabled, a new user confirms the email first, then signs in to establish the WordPI session. WordPI account sessions last up to 30 days. Password reset is not wired into the app yet. When `WORDPI_DATABASE_URL` is set, wallet balances, account-to-wallet mappings, sessions, payment records, usage ledger, reservations, and daily refill schedules are stored in Supabase Postgres. Without it, development uses `data/billing.sqlite3`, which is separate for each app instance. Moving existing balances requires a one-time migration from the SQLite database that currently holds them. Back up both that database and `data/billing_session.secret` before migrating.
+
+The migration script defaults to a dry run and refuses to import into a non-empty destination. After setting `WORDPI_DATABASE_URL` locally, inspect the selected source first.
+
+```sh
+python3 scripts/migrate_sqlite_billing_to_postgres.py --source /path/to/billing.sqlite3
+```
+
+Add `--apply` only after reviewing the counts and confirming this is the intended source.
+
+```sh
+python3 scripts/migrate_sqlite_billing_to_postgres.py --source /path/to/billing.sqlite3 --apply
+```
+
+This importer handles one SQLite source at a time and will not merge two histories. If both local WordPI and Pxxl already have account, payment, or balance records, preserve both databases and reconcile them before importing. The Pxxl database is not available from this workspace, so do not migrate the local database as the sole source until the deployed records have been checked. Configure the same `WORDPI_DATABASE_URL` in local `.env` and Pxxl secrets, then restart both app instances after the migration.
 
 ## Project layout
 

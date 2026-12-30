@@ -10,9 +10,10 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -36,6 +37,158 @@ ACCOUNT_PASSWORD_MIN_LENGTH = 12
 _session_user = ContextVar("wordpi_billing_user", default=None)
 _session_job = ContextVar("wordpi_billing_job", default=None)
 _session_model = ContextVar("wordpi_billing_model", default=None)
+_postgres_schema_lock = threading.Lock()
+_postgres_schema_ready = False
+
+
+POSTGRES_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS wallets (
+        user_id TEXT PRIMARY KEY,
+        balance_units BIGINT NOT NULL DEFAULT 0,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS payments (
+        reference TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        amount_ngn BIGINT NOT NULL,
+        status TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        credited_at DOUBLE PRECISION
+    )""",
+    """CREATE TABLE IF NOT EXISTS wallet_ledger (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        job_id TEXT,
+        kind TEXT NOT NULL,
+        delta_units BIGINT NOT NULL,
+        reference TEXT UNIQUE,
+        model TEXT,
+        input_tokens BIGINT,
+        output_tokens BIGINT,
+        reasoning_tokens BIGINT,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS reservations (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        job_id TEXT,
+        model TEXT NOT NULL,
+        reserved_units BIGINT NOT NULL,
+        settled_units BIGINT,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS job_owners (
+        job_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS accounts (
+        user_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL UNIQUE,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL DEFAULT '',
+        created_at DOUBLE PRECISION NOT NULL,
+        supabase_user_id TEXT,
+        email_confirmed INTEGER NOT NULL DEFAULT 1
+    )""",
+    """CREATE TABLE IF NOT EXISTS account_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        last_seen_at DOUBLE PRECISION NOT NULL,
+        expires_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS account_login_attempts (
+        attempt_key TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL,
+        window_started_at DOUBLE PRECISION NOT NULL,
+        locked_until DOUBLE PRECISION NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS wallet_daily_allowances (
+        user_id TEXT PRIMARY KEY,
+        units BIGINT NOT NULL,
+        interval_seconds BIGINT NOT NULL,
+        next_refill_at DOUBLE PRECISION NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+)
+
+POSTGRES_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS wallet_ledger_user_time ON wallet_ledger(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS wallet_ledger_job ON wallet_ledger(job_id)",
+    "CREATE INDEX IF NOT EXISTS account_sessions_user_time ON account_sessions(user_id, created_at)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS accounts_supabase_user_id ON accounts(supabase_user_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS accounts_email_casefold ON accounts(lower(email))",
+)
+
+
+class _PostgresConnection:
+    """Small qmark-compatible adapter for the existing synchronous billing SQL."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, query, parameters=()):
+        statement = str(query).strip()
+        if statement.upper() == "BEGIN IMMEDIATE":
+            if int(self.connection.info.transaction_status) == 0:
+                return self.connection.execute("BEGIN")
+            return None
+        return self.connection.execute(statement.replace("?", "%s"), parameters or ())
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def close(self):
+        self.connection.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, error_type, error, traceback):
+        try:
+            if error_type:
+                self.connection.rollback()
+            else:
+                self.connection.commit()
+        finally:
+            self.connection.close()
+
+
+def shared_database_configured():
+    return bool(os.getenv("WORDPI_DATABASE_URL", "").strip())
+
+
+def _postgres_connection_options(database_url):
+    """Adapt Supabase's pooler URI for psycopg/libpq."""
+    parsed = urlsplit(database_url)
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    transaction_pooler = any(
+        key.lower() == "pgbouncer" and value.strip().lower() in ("true", "1", "yes")
+        for key, value in query
+    )
+    filtered_query = [(key, value) for key, value in query if key.lower() != "pgbouncer"]
+    connection_uri = urlunsplit((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path,
+        urlencode(filtered_query),
+        parsed.fragment,
+    ))
+    options = {"connect_timeout": 10, "sslmode": "require"}
+    if transaction_pooler:
+        # Supabase's pgbouncer=true hint is not a libpq option. Remove it from
+        # the URI and disable per-connection prepared statements for transaction mode.
+        options["prepare_threshold"] = None
+    return connection_uri, options
+
+
+def _for_update(query):
+    return query + " FOR UPDATE" if shared_database_configured() else query
 
 
 class WalletInsufficientBalanceError(RuntimeError):
@@ -229,12 +382,43 @@ def public_status():
         "currency": "NGN",
         "minimum_topup_ngn": MIN_TOPUP_NGN,
         "ngn_per_pi": float(ngn_per_pi()),
+        "database_shared": shared_database_configured(),
         "message": "Wallet and checkout are ready." if is_enabled else
             "Wallet top-ups are not available yet. Local rewrites still work.",
     }
 
 
 def _connect():
+    database_url = os.getenv("WORDPI_DATABASE_URL", "").strip()
+    if database_url:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as error:
+            raise RuntimeError(
+                "Shared WordPI storage needs psycopg. Install the project requirements before using WORDPI_DATABASE_URL."
+            ) from error
+        connection_uri, connection_options = _postgres_connection_options(database_url)
+        connection = psycopg.connect(connection_uri, row_factory=dict_row, **connection_options)
+        global _postgres_schema_ready
+        try:
+            with _postgres_schema_lock:
+                if not _postgres_schema_ready:
+                    for statement in POSTGRES_SCHEMA:
+                        connection.execute(statement)
+                    connection.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS supabase_user_id TEXT")
+                    connection.execute(
+                        "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS email_confirmed INTEGER NOT NULL DEFAULT 1"
+                    )
+                    for statement in POSTGRES_INDEXES:
+                        connection.execute(statement)
+                    connection.commit()
+                    _postgres_schema_ready = True
+            return _PostgresConnection(connection)
+        except Exception:
+            connection.close()
+            raise
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH, timeout=20)
     connection.row_factory = sqlite3.Row
@@ -461,7 +645,7 @@ def _wallet_has_pending_value(user_id, connection=None):
     connection = connection or _connect()
     try:
         row = connection.execute(
-            "SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)
+            _for_update("SELECT balance_units FROM wallets WHERE user_id=?"), (user_id,)
         ).fetchone()
         if row and int(row["balance_units"]) > 0:
             return True
@@ -520,7 +704,7 @@ def register_account(user_id, email, password):
         if wallet_account and wallet_account["supabase_user_id"]:
             raise AccountAlreadyExists("This wallet already has a WordPI account. Sign in instead.")
         email_account = connection.execute(
-            "SELECT user_id FROM accounts WHERE email=? COLLATE NOCASE", (email,)
+            "SELECT user_id FROM accounts WHERE lower(email)=?", (email,)
         ).fetchone()
         if email_account and email_account["user_id"] != user_id:
             raise AccountEmailTaken("An account already uses that email address. Sign in instead.")
@@ -533,7 +717,7 @@ def register_account(user_id, email, password):
             "SELECT user_id FROM accounts WHERE supabase_user_id=?", (identity["supabase_user_id"],)
         ).fetchone()
         email_row = connection.execute(
-            "SELECT user_id FROM accounts WHERE email=? COLLATE NOCASE", (email,)
+            "SELECT user_id FROM accounts WHERE lower(email)=?", (email,)
         ).fetchone()
         if remote_row and remote_row["user_id"] != user_id:
             connection.rollback()
@@ -602,7 +786,7 @@ def login_account(email, password, *, remote_key="", current_wallet_id=None):
             (identity["supabase_user_id"],),
         ).fetchone()
         email_row = connection.execute(
-            "SELECT user_id, account_id, email, supabase_user_id FROM accounts WHERE email=? COLLATE NOCASE",
+            "SELECT user_id, account_id, email, supabase_user_id FROM accounts WHERE lower(email)=?",
             (email,),
         ).fetchone()
         if row:
@@ -650,7 +834,9 @@ def login_account(email, password, *, remote_key="", current_wallet_id=None):
                     "VALUES (?, ?, ?, '', ?, ?, 1)",
                     (target_user_id, account_id, email, now, identity["supabase_user_id"]),
                 )
-            except sqlite3.IntegrityError as error:
+            except Exception as error:
+                if not isinstance(error, sqlite3.IntegrityError) and getattr(error, "sqlstate", None) != "23505":
+                    raise
                 connection.rollback()
                 raise AccountEmailTaken("That email is already linked to another WordPI wallet.") from error
         connection.execute("DELETE FROM account_login_attempts WHERE attempt_key=?", (attempt_key,))
@@ -815,7 +1001,7 @@ def refill_test_wallet(user_id):
             connection.rollback()
             raise AccountError("Wait for the current rewrite to finish before refilling the test balance.")
         row = connection.execute(
-            "SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)
+            _for_update("SELECT balance_units FROM wallets WHERE user_id=?"), (user_id,)
         ).fetchone()
         if not row:
             connection.rollback()
@@ -858,7 +1044,7 @@ def _apply_due_daily_refill(user_id):
     with _connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         allowance = connection.execute(
-            "SELECT units, interval_seconds, next_refill_at FROM wallet_daily_allowances WHERE user_id=? AND active=1",
+            _for_update("SELECT units, interval_seconds, next_refill_at FROM wallet_daily_allowances WHERE user_id=? AND active=1"),
             (user_id,),
         ).fetchone()
         if not allowance or float(allowance["next_refill_at"]) > now:
@@ -872,7 +1058,7 @@ def _apply_due_daily_refill(user_id):
             connection.commit()
             return 0
         wallet_row = connection.execute(
-            "SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)
+            _for_update("SELECT balance_units FROM wallets WHERE user_id=?"), (user_id,)
         ).fetchone()
         if not wallet_row:
             connection.rollback()
@@ -903,7 +1089,7 @@ def _release_stale_reservations(user_id, *, age_seconds=600):
     with _connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         rows = connection.execute(
-            "SELECT id, job_id, model, reserved_units FROM reservations WHERE user_id=? AND settled_units IS NULL AND created_at<?",
+            _for_update("SELECT id, job_id, model, reserved_units FROM reservations WHERE user_id=? AND settled_units IS NULL AND created_at<?"),
             (user_id, cutoff),
         ).fetchall()
         for row in rows:
@@ -913,7 +1099,7 @@ def _release_stale_reservations(user_id, *, age_seconds=600):
             )
             connection.execute("UPDATE reservations SET settled_units=0 WHERE id=?", (row["id"],))
             connection.execute(
-                "INSERT OR IGNORE INTO wallet_ledger(id, user_id, job_id, kind, delta_units, reference, model, created_at) VALUES (?, ?, ?, 'release', ?, ?, ?, ?)",
+                "INSERT INTO wallet_ledger(id, user_id, job_id, kind, delta_units, reference, model, created_at) VALUES (?, ?, ?, 'release', ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                 (uuid.uuid4().hex, user_id, row["job_id"], row["reserved_units"],
                  "stale:" + row["id"], row["model"], time.time()),
             )
@@ -1024,7 +1210,9 @@ def verify_and_credit(reference):
     now = time.time()
     with _connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        current = connection.execute("SELECT status FROM payments WHERE reference=?", (reference,)).fetchone()
+        current = connection.execute(
+            _for_update("SELECT status FROM payments WHERE reference=?"), (reference,)
+        ).fetchone()
         if current and current["status"] == "success":
             row = connection.execute("SELECT balance_units FROM wallets WHERE user_id=?", (payment["user_id"],)).fetchone()
             connection.commit()
@@ -1129,7 +1317,7 @@ def job_context(user_id, job_id, model=None):
     if user_id:
         with _connect() as connection:
             connection.execute(
-                "INSERT OR IGNORE INTO job_owners(job_id, user_id, created_at) VALUES (?, ?, ?)",
+                "INSERT INTO job_owners(job_id, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
                 (job_id, user_id, time.time()),
             )
     try:
@@ -1158,7 +1346,9 @@ def reserve_request(user_id, job_id, model, input_chars, max_output_tokens):
     reservation_id = uuid.uuid4().hex
     with _connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute("SELECT balance_units FROM wallets WHERE user_id=?", (user_id,)).fetchone()
+        row = connection.execute(
+            _for_update("SELECT balance_units FROM wallets WHERE user_id=?"), (user_id,)
+        ).fetchone()
         balance = int(row["balance_units"]) if row else 0
         if balance < reserve_units:
             connection.rollback()
@@ -1196,6 +1386,12 @@ def settle_request(reservation_id, provider_usage, *, response_received, estimat
     delta = reserve_units - actual
     with _connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        current = connection.execute(
+            _for_update("SELECT settled_units FROM reservations WHERE id=?"), (reservation_id,)
+        ).fetchone()
+        if not current or current["settled_units"] is not None:
+            connection.commit()
+            return int(current["settled_units"]) if current and current["settled_units"] is not None else None
         connection.execute("UPDATE wallets SET balance_units=balance_units+? WHERE user_id=?", (delta, reservation["user_id"]))
         connection.execute("UPDATE reservations SET settled_units=? WHERE id=?", (actual, reservation_id))
         connection.execute(
