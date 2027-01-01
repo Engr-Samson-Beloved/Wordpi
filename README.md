@@ -7,6 +7,9 @@ WordPI is a document rewriting assistant that adapts text to a specific author's
 - Rewrites pasted text or uploaded files (`.docx`, `.pdf`) in the author's voice
 - Sentence-level rewriting with a similarity check: sentences too close to the original are regenerated
 - Keeps headings, paragraphs and document structure intact for `.docx` output
+- Runs whole `.docx` or `.txt` documents in a resumable background job, with per-part checkpoints and partial export
+- Creates an original 150–1,000-word draft from a brief in the saved author voice
+- Includes HumanAI chat that uses the same author profile and displays PI usage per reply
 - Rejoins sentences that were split across paragraphs (e.g. a continuation paragraph starting lowercase after one that doesn't end with punctuation)
 - RAG retrieval over an embedded document library (ChromaDB + sentence-transformers)
 - Gemini, FreeModel, and Groq can each be selected as the primary provider in Local API settings
@@ -47,6 +50,65 @@ uvicorn api.main:app --reload --port 8000
 - Health check: http://localhost:8000/health
 
 ## API
+
+### Whole-document background rewrite
+
+The workspace can submit a Word or text document as one job. The worker rewrites
+the existing review sections in order using the same Gemini rewrite function,
+saving each completed part to the configured database. Jobs can be paused after
+the active part, resumed after a browser or server restart, retried from a failed
+part, and exported with unfinished parts left in their original wording.
+
+DOCX export keeps the uploaded package, including its images, tables, headings,
+headers and footers. Rewritten text is mapped back into the source paragraphs
+while retaining their run formatting. A paragraph-count mismatch stops that
+part from being marked complete so the output stays aligned.
+
+- `POST /document-rewrites` accepts `file`, `sections_json`, and optional `prompt_suffix`, `use_examples`, and `model` fields.
+- `GET /document-rewrites/{job_id}` returns progress, per-part status, estimated time after the first completed part, and usage.
+- `POST /document-rewrites/{job_id}/pause` pauses after the current part.
+- `POST /document-rewrites/{job_id}/resume` resumes at the first unfinished or failed part.
+- `GET /document-rewrites/{job_id}/download?partial=true` exports completed work while keeping original wording in unfinished parts.
+- `GET /document-rewrites/{job_id}/download` exports the completed document.
+- `GET /document-rewrites` lists saved jobs for the current WordPI account.
+- `DELETE /document-rewrites/{job_id}` removes a paused, failed, or completed job and its uploaded source.
+
+Whole-document jobs support up to 50,000 words, 500 parts, and 40 MB per upload.
+PDF rewriting remains available in the section review flow. Whole-document PDF
+export is not enabled yet because replacing text while retaining page layout
+needs a separate layout-aware export path.
+
+The worker runs inside the FastAPI service and checkpoints each part in the
+database. Local development uses the local billing SQLite database. A deployed
+instance needs `WORDPI_DATABASE_URL` pointed at shared persistent Postgres for
+jobs to survive instance replacement and to appear across signed-in sessions.
+Workers renew a lease while a part runs. Another app instance only resumes the
+job after that lease expires, which avoids overlapping rewrites during a deploy.
+The on-screen time estimate starts after the first part completes and updates
+from the observed part durations.
+The database stores the uploaded document and part outputs until the job is
+removed. Treat it as private document storage.
+
+### Author-voice drafting and chat
+
+The workspace's Create document action generates an original draft from a
+title, topic brief, intended audience, and optional instructions. The result is
+loaded into the existing document review workspace and saved in the browser.
+The first release supports 150 to 1,000 words in one generation request.
+
+HumanAI uses the same saved author voice guide for replies. It sends up to the
+most recent 12 turns for context. Chat messages are stored in browser local
+storage, separated by the signed-in WordPI account when available, and are not
+synced across devices. PI usage is recorded for each generated document and
+chat reply.
+
+- `POST /author/document` accepts `title`, `topic`, and optional `audience`, `instructions`, and `target_words` fields.
+- `POST /author/chat` accepts a short `messages` history with `user` and `assistant` roles.
+
+The first document-creation release uses one bounded generation call. A longer
+paper-writing flow with a visible section plan, per-section background progress,
+pause/resume, and partial export is a follow-up, using the same checkpoint
+approach as whole-document rewriting.
 
 ### `POST /rewrite`
 
@@ -153,14 +215,13 @@ KORAPAY_SECRET_KEY=your_korapay_secret_key
 WORDPI_FREEMODEL_API_KEY=your_server_owned_freemodel_key
 WORDPI_PUBLIC_URL=https://your-wordpi-domain.example
 WORDPI_USD_NGN_RATE=1397.46
-WORDPI_BILLING_MODEL=gemini-3.8-flash
 WORDPI_SESSION_SECRET=use-a-long-random-secret
 WORDPI_DATABASE_URL=postgresql://postgres.PROJECT_REF:DB_PASSWORD@POOLER_HOST:5432/postgres?sslmode=require
 ```
 
 The server must use HTTPS in a public deployment. The dedicated `WORDPI_FREEMODEL_API_KEY` is used for prepaid calls and is never returned to the browser. Customer top-ups are credited only after server-side Korapay transaction verification. The signed webhook is configured as `https://your-wordpi-domain.example/billing/korapay/webhook`. Minimum top-up is ₦1,000. Credits follow the selected WordPI price of $11 per 30 million FreeModel plan units. Korapay's merchant-borne transaction fees reduce WordPI's proceeds and do not increase the user's credited amount.
 
-Naira top-ups are converted into PI-token balance using the configured WordPI price, and the wallet displays both the remaining PI tokens and their Naira value. The live meter distinguishes raw provider-reported tokens from model-weighted plan units. WordPI displays PI, with 1 PI equal to 1,000 weighted plan units. The section meter works in local mode even when Korapay is off, without deducting a balance. If FreeModel omits token usage for a successful response, WordPI uses an explicitly marked text-length estimate. Prepaid users can choose GPT-6 Luna at 1× token burn or either Gemini model at 2× token burn. `WORDPI_BILLING_MODEL` supplies the configured default when a model choice is unavailable. API-key settings and model tests are disabled while prepaid service mode is active so customers cannot change the shared provider or run unmetered test calls.
+Naira top-ups are converted into PI-token balance using the configured WordPI price, and the wallet displays both the remaining PI tokens and their Naira value. The live meter distinguishes raw provider-reported tokens from model-weighted plan units. WordPI displays PI, with 1 PI equal to 1,000 weighted plan units. The section meter works in local mode even when Korapay is off, without deducting a balance. If FreeModel omits token usage for a successful response, WordPI uses an explicitly marked text-length estimate. Prepaid rewrites use Gemini 3.8 Flash at the current 2× WordPI burn rate. API-key settings and model tests are disabled while prepaid service mode is active so customers cannot change the shared provider or run unmetered test calls.
 
 WordPI account passwords and email confirmation are handled by Supabase Auth. WordPI assigns a stable `WP-...` account ID and uses revocable server-side sessions. Creating an account links the wallet already open in that browser. Sign-in resolves the Supabase user to the same WordPI wallet record, so its PI balance and ledger remain together across browser sessions. New top-ups require a signed-in account. If someone signs in while a different browser wallet still has PI or a payment in progress, WordPI blocks the switch and leaves both balances untouched.
 

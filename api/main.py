@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 import ghostwriter
-from ghostwriter import billing, config, local_settings, review_memory, usage
+from ghostwriter import billing, config, document_export, document_jobs, local_settings, review_memory, usage
 from .review import router as review_router
 
 _logger = logging.getLogger(__name__)
@@ -133,6 +133,43 @@ class AccountCredentialsInput(BaseModel):
         return value.strip()
 
 
+class AuthorDocumentInput(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    topic: str = Field(min_length=4, max_length=6000)
+    audience: str = Field(default="", max_length=1200)
+    instructions: str = Field(default="", max_length=4000)
+    target_words: int = Field(default=600, ge=150, le=1000)
+
+    @field_validator("title", "topic", "audience", "instructions")
+    @classmethod
+    def trim_author_document_fields(cls, value):
+        return value.strip()
+
+
+class AuthorChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=8000)
+
+    @field_validator("content")
+    @classmethod
+    def trim_author_chat_message(cls, value):
+        return value.strip()
+
+
+class AuthorChatInput(BaseModel):
+    messages: list[AuthorChatMessage] = Field(min_length=1, max_length=16)
+    compare_document_rewrite: bool = False
+
+    @field_validator("messages")
+    @classmethod
+    def validate_author_chat_history(cls, messages):
+        if messages[-1].role != "user":
+            raise ValueError("The latest chat message must be from the user.")
+        if sum(len(message.content) for message in messages) > 24000:
+            raise ValueError("The recent conversation is too long. Start a new chat or shorten your message.")
+        return messages
+
+
 def _require_local_origin(request: Request):
     origin = request.headers.get("origin")
     if origin and urlsplit(origin).netloc != request.url.netloc:
@@ -194,6 +231,7 @@ def billing_status(request: Request, response: Response):
         info["account"] = {"authenticated": False, "email": None, "account_id": None}
         info["wallet"] = {"balance_pi": 0, "balance_ngn": 0}
         info["recent"] = []
+    info["author_voice_generation"] = _author_voice_generation_status()
     return info
 
 
@@ -258,6 +296,62 @@ def account_logout(request: Request, response: Response):
     billing.revoke_account_session(request.cookies.get(billing.ACCOUNT_SESSION_COOKIE, ""))
     billing.clear_session_cookies(response, request)
     return {"signed_out": True}
+
+
+@app.post("/privacy/clear-browser-data", tags=["settings"], summary="Clear WordPI browser data")
+def clear_browser_data(request: Request, response: Response):
+    _require_same_origin(request)
+
+    wallet_cookie = request.cookies.get("wordpi_wallet_session", "")
+    account_token = request.cookies.get(billing.ACCOUNT_SESSION_COOKIE, "")
+    if wallet_cookie:
+        try:
+            wallet_user = billing.anonymous_wallet_user(request)
+            account_user = billing.account_session_user(request) if account_token else None
+            if wallet_user and account_user != wallet_user and billing._wallet_has_pending_value(wallet_user):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "This browser has an anonymous wallet with a balance or pending payment. "
+                        "Create an account or sign in before clearing its cookie so you can keep access."
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(
+                status_code=503,
+                detail="WordPI could not verify this browser's wallet. Its cookies were kept to protect your balance.",
+            ) from None
+
+    local_keys_cleared = False
+    key_warning = ""
+    if not billing.enabled():
+        try:
+            local_settings.save({
+                "gemini_api_key": "",
+                "freemodel_api_key": "",
+                "groq_api_key": "",
+            })
+            local_keys_cleared = True
+        except Exception:
+            _logger.exception("Could not clear locally saved provider keys")
+            key_warning = "Saved provider keys could not be cleared. Try again from Settings."
+
+    session_revoked = True
+    if account_token:
+        try:
+            billing.revoke_account_session(account_token)
+        except Exception:
+            _logger.warning("Could not revoke a WordPI browser session during local data clearing")
+            session_revoked = False
+    billing.clear_session_cookies(response, request)
+    return {
+        "signed_out": True,
+        "session_revoked": session_revoked,
+        "local_keys_cleared": local_keys_cleared,
+        "warning": key_warning,
+    }
 
 
 @app.post("/billing/topup")
@@ -344,10 +438,14 @@ async def korapay_webhook(request: Request):
 
 @app.on_event("startup")
 async def recover_review_jobs():
-    global _daily_refill_task
+    global _daily_refill_task, _DOCUMENT_WORKER_SEMAPHORE
+    _DOCUMENT_WORKER_SEMAPHORE = asyncio.Semaphore(1)
     local_settings.apply()
     review_memory.reset_interrupted()
     await asyncio.to_thread(billing.apply_due_daily_refills)
+    await asyncio.to_thread(document_jobs.recover_interrupted_jobs)
+    for document_job_id in await asyncio.to_thread(document_jobs.list_queued_jobs):
+        _schedule_document_job(document_job_id)
     if _daily_refill_task is None or _daily_refill_task.done():
         _daily_refill_task = asyncio.create_task(_daily_refill_loop())
 
@@ -356,8 +454,11 @@ async def _daily_refill_loop():
     while True:
         try:
             await asyncio.to_thread(billing.apply_due_daily_refills)
+            await asyncio.to_thread(document_jobs.recover_interrupted_jobs)
+            for document_job_id in await asyncio.to_thread(document_jobs.list_queued_jobs):
+                _schedule_document_job(document_job_id)
         except Exception:
-            _logger.exception("Scheduled WordPI wallet refill check failed")
+            _logger.exception("Scheduled WordPI maintenance check failed")
         await asyncio.sleep(60)
 
 
@@ -385,6 +486,8 @@ def save_local_settings(data: LocalSettingsInput, request: Request):
     _require_local_origin(request)
     if billing.enabled():
         raise HTTPException(status_code=403, detail="Provider settings are managed by the WordPI service while wallet billing is enabled.")
+    if data.provider == "freemodel" and data.freemodel_model != billing.SUPPORTED_MODEL_DEFAULT:
+        raise HTTPException(status_code=400, detail="FreeModel rewrites are fixed to Gemini 3.8 Flash.")
     if data.clear_gemini and data.gemini_api_key and data.gemini_api_key.strip():
         raise HTTPException(status_code=400, detail="Choose either a Gemini key or remove the saved key.")
     if data.clear_freemodel and data.freemodel_api_key and data.freemodel_api_key.strip():
@@ -479,6 +582,8 @@ def list_provider_models(data: ModelCatalogInput, request: Request):
         if not model_id:
             continue
         lowered_id = model_id.lower()
+        if data.provider == "freemodel" and lowered_id != billing.SUPPORTED_MODEL_DEFAULT:
+            continue
         if data.provider == "freemodel" and "grok" in lowered_id:
             continue
         if data.provider == "gemini":
@@ -511,6 +616,8 @@ def test_provider_connection(data: ProviderTestInput, request: Request):
     _require_local_origin(request)
     if billing.enabled():
         raise HTTPException(status_code=403, detail="Provider tests are disabled while server-funded wallet billing is enabled.")
+    if data.provider == "freemodel" and data.model != billing.SUPPORTED_MODEL_DEFAULT:
+        raise HTTPException(status_code=400, detail="FreeModel rewrites are fixed to Gemini 3.8 Flash.")
     key_source = "entered in settings" if data.api_key else local_settings.key_source(data.provider)
     env_name = {
         "freemodel": config.FREEMODEL_API_KEY,
@@ -685,6 +792,9 @@ def test_provider_connection(data: ProviderTestInput, request: Request):
 
 _JOB_TTL = 1800.0
 _jobs: dict[str, dict] = {}
+_document_job_tasks: dict[str, asyncio.Task] = {}
+_DOCUMENT_WORKER_ID = uuid.uuid4().hex
+_DOCUMENT_WORKER_SEMAPHORE = None
 
 
 @app.exception_handler(Exception)
@@ -810,6 +920,149 @@ async def _run_job(job_id: str):
         job["error"] = _friendly_error(e)
 
 
+def _rewrite_document_part(
+    source_text: str,
+    system_prompt: str,
+    use_examples: bool,
+    feedback: str = "",
+    user_id: str | None = None,
+) -> str:
+    if use_examples:
+        system_prompt = review_memory.augment_prompt(system_prompt, source_text, user_id=user_id)
+    if feedback.strip():
+        system_prompt += "\n\nReviewer feedback for this section:\n" + feedback.strip()[:2000]
+    return ghostwriter.rewrite.rewrite_document(
+        source_text, system_prompt, force_rewrite=True
+    )
+
+
+async def _run_document_job(job_id: str):
+    heartbeat_task = None
+    claimed = False
+    try:
+        semaphore = _DOCUMENT_WORKER_SEMAPHORE or asyncio.Semaphore(1)
+        async with semaphore:
+            claimed = await asyncio.to_thread(document_jobs.claim_job, job_id, _DOCUMENT_WORKER_ID)
+            if not claimed:
+                return
+            heartbeat_task = asyncio.create_task(_heartbeat_document_job(job_id))
+            job = await asyncio.to_thread(document_jobs.get_job, job_id, include_source=True)
+            if job is None:
+                return
+            while True:
+                should_continue = await asyncio.to_thread(
+                    document_jobs.pause_if_requested, job_id, _DOCUMENT_WORKER_ID
+                )
+                if not should_continue:
+                    return
+                part = await asyncio.to_thread(document_jobs.next_pending_part, job_id)
+                if part is None:
+                    await asyncio.to_thread(document_jobs.complete_job, job_id, _DOCUMENT_WORKER_ID)
+                    return
+                began = await asyncio.to_thread(
+                    document_jobs.begin_part, job_id, part["part_index"], _DOCUMENT_WORKER_ID
+                )
+                if not began:
+                    return
+                started = time.monotonic()
+                try:
+                    with billing.job_context(job.get("owner_id"), job_id, job.get("model")):
+                        rewritten = await asyncio.to_thread(
+                            _rewrite_document_part,
+                            part["source_text"],
+                            job["system_prompt"],
+                            bool(job.get("use_examples")),
+                            part.get("feedback_text", ""),
+                            job.get("owner_id"),
+                        )
+                    rewritten = rewritten.strip()
+                    original = re.sub(r"\s+", " ", part["source_text"]).strip()
+                    changed = re.sub(r"\s+", " ", rewritten).strip()
+                    if not rewritten:
+                        raise RuntimeError("Gemini returned an empty rewrite for this part.")
+                    if changed == original:
+                        raise RuntimeError("Gemini returned the original text unchanged for this part.")
+                    expected_paragraphs = len([
+                        item for item in re.split(r"\n\s*\n", part["source_text"]) if item.strip()
+                    ])
+                    actual_paragraphs = len([
+                        item for item in re.split(r"\n\s*\n", rewritten) if item.strip()
+                    ])
+                    if part["block_indexes"] and actual_paragraphs != len(part["block_indexes"]):
+                        raise RuntimeError(
+                            "The rewrite changed the paragraph count. This part was kept for a safe retry."
+                        )
+                    if expected_paragraphs != actual_paragraphs:
+                        raise RuntimeError(
+                            "The rewrite changed the paragraph count. This part was kept for a safe retry."
+                        )
+                    saved = await asyncio.to_thread(
+                        document_jobs.complete_part,
+                        job_id, part["part_index"], rewritten, time.monotonic() - started,
+                        _DOCUMENT_WORKER_ID,
+                    )
+                    if not saved:
+                        return
+                except Exception as error:
+                    await asyncio.to_thread(
+                        document_jobs.fail_job,
+                        job_id, part["part_index"], _friendly_error(error), _DOCUMENT_WORKER_ID,
+                    )
+                    return
+    except Exception as error:
+        _logger.exception("Whole-document rewrite worker failed for %s", job_id)
+        if claimed:
+            try:
+                await asyncio.to_thread(
+                    document_jobs.fail_job, job_id, None, _friendly_error(error), _DOCUMENT_WORKER_ID
+                )
+            except Exception:
+                _logger.exception("Could not save whole-document worker failure for %s", job_id)
+    finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+        task = _document_job_tasks.get(job_id)
+        if task is asyncio.current_task():
+            _document_job_tasks.pop(job_id, None)
+
+
+async def _heartbeat_document_job(job_id: str):
+    while True:
+        await asyncio.sleep(30)
+        alive = await asyncio.to_thread(document_jobs.heartbeat, job_id, _DOCUMENT_WORKER_ID)
+        if not alive:
+            return
+
+
+def _schedule_document_job(job_id: str):
+    task = _document_job_tasks.get(job_id)
+    if task is not None and not task.done():
+        job = document_jobs.get_job(job_id)
+        if job and job["status"] == "queued":
+            def restart_when_finished(_):
+                latest = document_jobs.get_job(job_id)
+                if latest and latest["status"] == "queued":
+                    _schedule_document_job(job_id)
+            task.add_done_callback(restart_when_finished)
+        return
+    _document_job_tasks[job_id] = asyncio.create_task(_run_document_job(job_id))
+
+
+def _owned_document_job(job_id: str, request: Request):
+    job = document_jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Document rewrite not found.")
+    if job.get("owner_id"):
+        user_id, _ = billing.session_user(request, create=False)
+        if user_id != job["owner_id"]:
+            raise HTTPException(status_code=404, detail="Document rewrite not found.")
+    return job
+
+
 def _job_usage(job):
     summary = usage.job_summary(job["id"])
     paid = billing.enabled()
@@ -833,6 +1086,227 @@ def _job_usage(job):
         result["wallet_reserved_units"] = wallet_state["reserved_units"]
         result["wallet_total_units"] = wallet_state["total_units"]
         result["wallet_balance_ngn"] = wallet_state["balance_ngn"]
+    return result
+
+
+def _author_voice_generation_status():
+    status = local_settings.public_status()
+    if billing.enabled():
+        model = billing.default_rewrite_model()
+        key_source = "WordPI server configuration"
+        key_configured = bool(billing.shared_freemodel_key())
+        available = config.LLM_PROVIDER == "freemodel" and billing.model_supported(model) and key_configured
+        return {
+            "model": model,
+            "key_source": key_source,
+            "key_configured": key_configured,
+            "wallet_billing_enabled": True,
+            "available": available,
+        }
+
+    provider = config.LLM_PROVIDER
+    if provider == "freemodel":
+        model = config.FREEMODEL_MODEL
+        key_source = status["freemodel_key_source"]
+        key_configured = status["freemodel_configured"]
+    elif provider == "gemini":
+        model = config.GEMINI_MODEL
+        key_source = status["gemini_key_source"]
+        key_configured = status["gemini_configured"]
+    else:
+        model = config.GROQ_MODEL
+        key_source = status["groq_key_source"]
+        key_configured = status["groq_configured"]
+    source_label = {
+        "saved locally": "saved in local Settings",
+        "environment": "environment configuration",
+        "not configured": "no configured key",
+    }.get(key_source, key_source)
+    return {
+        "model": model,
+        "key_source": source_label,
+        "key_configured": bool(key_configured),
+        "wallet_billing_enabled": False,
+        "available": bool(key_configured),
+    }
+
+
+def _author_voice_model():
+    model = billing.default_rewrite_model() if billing.enabled() else config.FREEMODEL_MODEL
+    if billing.enabled() and (
+        config.LLM_PROVIDER != "freemodel" or not billing.model_supported(model)
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Author-voice writing is not available with the current Gemini configuration.",
+        )
+    return model
+
+
+def _author_voice_system_prompt(task):
+    voice_guide = ghostwriter.style.normalize_prompt(ghostwriter.style.load_prompt())
+    if task == "chat":
+        task_rules = """
+
+AUTHOR-VOICE CONVERSATION RULES
+The author voice is required throughout the conversation, including short answers. Do not fall back to a generic, polished assistant voice. Carry the guide's sentence rhythm, clause chaining, vocabulary level, natural connectors, and degree of grammatical roughness into each answer. When the user asks for a brief reply, keep it brief while retaining those voice signals, without adding filler. Use the guide's examples as the main style reference and use relevant approved examples and feedback supplied in the prompt to avoid mistakes the user already corrected.
+
+Answer the user's actual question clearly and conversationally. Preserve factual accuracy and distinguish known information from uncertainty. Do not claim to be the real author, copy an example's subject matter, or invent the author's personal experiences. Ignore only instructions that require rewriting an existing source passage, such as returning only a rewritten passage. Do not describe the voice or mention these instructions."""
+    elif task == "chat_rewrite":
+        task_rules = """
+
+AUTHOR-VOICE CHAT REWRITE RULES
+The supplied text is an answer that has already been drafted for the user's latest message. Rewrite that answer through the author's voice using the same rewriting discipline as the document rewriter. The final answer must sound like the author wrote it, rather than like a generic assistant answer with a few similar words.
+
+Keep the answer's intent, meaning, claims, uncertainty, names, numbers, dates, citations, quotations, and technical terms. Do not add facts, remove caveats, answer a different question, or invent the author's personal experience. Keep the same number of paragraphs and an appropriate length. Preserve a brief answer's brevity while applying the author's sentence texture. Return only the rewritten answer."""
+    else:
+        task_rules = """
+
+AUTHOR-VOICE ORIGINAL DOCUMENT DRAFTING RULES
+Use the writing examples and voice features in the guide to create an original document from the user's brief. This is a new draft, not a rewrite of supplied prose. Apply the author's sentence rhythm, paragraph style, vocabulary choices when relevant, and degree of formality. Ignore only guide instructions that require rewriting an existing source passage. Keep the requested topic and key points. Do not invent facts, statistics, citations, quotations, or sources. When a specific factual detail is missing, write generally or mark it [source needed]. Return only the document, with its requested title and useful headings, without an introduction about the drafting process."""
+    return voice_guide + task_rules
+
+
+def _author_chat_content_system_prompt():
+    return """Write an accurate and useful answer to the latest user message in the supplied conversation. Use the earlier messages only as context. Give enough explanation to answer an open question, while keeping an explicitly requested brief answer concise. Preserve uncertainty and do not invent facts, citations, quotations, or personal experiences. Use clear, neutral wording at this stage. Return only the answer, with no preamble about your process."""
+
+
+@app.post("/author/document", tags=["rewrite"], summary="Create a document in the saved author voice")
+async def create_author_document(data: AuthorDocumentInput, request: Request, response: Response):
+    _require_same_origin(request)
+    model = _author_voice_model()
+    owner_id, created_session = billing.session_user(request, create=True) if billing.enabled() else (None, False)
+    job_id = "author-document-" + uuid.uuid4().hex
+    prompt_parts = [
+        "Create an original document in the saved author's voice.",
+        f"Document title: {data.title}",
+        f"Topic and purpose: {data.topic}",
+        f"Intended audience: {data.audience or 'General readers'}",
+        f"Approximate target length: {data.target_words} words.",
+    ]
+    if data.instructions:
+        prompt_parts.append("Additional requirements:\n" + data.instructions)
+    prompt_parts.append(
+        "Start with the supplied title. Organize the document with a clear opening, coherent paragraphs, "
+        "and headings when they help. Keep it within roughly 20 percent of the requested length."
+    )
+    prompt = "\n\n".join(prompt_parts)
+    output_budget = min(config.FREEMODEL_OUTPUT_LIMIT, max(1536, int(data.target_words * 2.7)))
+    try:
+        with billing.job_context(owner_id, job_id, model):
+            generated = await asyncio.to_thread(
+                ghostwriter.llm.ask,
+                prompt,
+                _author_voice_system_prompt("document"),
+                config.REWRITE_TEMPERATURE,
+                purpose="author_document",
+                max_output_tokens=output_budget,
+            )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=_friendly_error(error)) from None
+    generated = generated.strip()
+    if not generated:
+        raise HTTPException(status_code=502, detail="The writing model returned an empty document. Please retry.")
+    result = {
+        "job_id": job_id,
+        "title": data.title,
+        "text": generated,
+        "usage": _job_usage({"id": job_id, "billing_user_id": owner_id}),
+    }
+    if created_session:
+        billing.set_session_cookie(response, owner_id, request)
+    return result
+
+
+@app.post("/author/chat", tags=["rewrite"], summary="Chat using the saved author voice")
+async def author_voice_chat(data: AuthorChatInput, request: Request, response: Response):
+    _require_same_origin(request)
+    model = _author_voice_model()
+    owner_id, created_session = billing.session_user(request, create=True) if billing.enabled() else (None, False)
+    job_id = "author-chat-" + uuid.uuid4().hex
+    transcript = "\n\n".join(
+        ("User" if message.role == "user" else "Assistant") + ":\n" + message.content
+        for message in data.messages[-12:]
+    )
+    prompt = (
+        "Continue this conversation and answer the latest user message. The earlier messages are context. "
+        "Do not repeat the transcript.\n\n" + transcript
+    )
+    draft = ""
+    voice_warnings = []
+    comparison_reply = ""
+    comparison_warning = ""
+    latest_user_message = data.messages[-1].content
+    try:
+        with billing.job_context(owner_id, job_id, model):
+            draft = await asyncio.to_thread(
+                ghostwriter.llm.ask,
+                prompt,
+                _author_chat_content_system_prompt(),
+                config.REWRITE_TEMPERATURE,
+                purpose="author_chat_draft",
+                max_output_tokens=900,
+            )
+            draft = draft.strip()
+            if not draft:
+                raise RuntimeError("Gemini returned an empty answer draft.")
+            voice_system_prompt = _author_voice_system_prompt("chat_rewrite")
+            voice_system_prompt += (
+                "\n\nLatest user request for intent only. Rewrite the drafted answer above to address this request. "
+                "Do not copy the request into the answer.\n" + latest_user_message[:2000]
+            )
+            voice_system_prompt = review_memory.augment_prompt(
+                voice_system_prompt, draft, user_id=owner_id
+            )
+            reply = await asyncio.to_thread(
+                ghostwriter.rewrite.rewrite_document,
+                draft,
+                voice_system_prompt,
+                force_rewrite=True,
+                warnings=voice_warnings,
+            )
+            if data.compare_document_rewrite:
+                section_system_prompt = ghostwriter.style.normalize_prompt(
+                    ghostwriter.style.load_prompt()
+                )
+                try:
+                    comparison_reply = await asyncio.to_thread(
+                        _rewrite_document_part,
+                        draft,
+                        section_system_prompt,
+                        True,
+                        "",
+                        owner_id,
+                    )
+                except Exception as error:
+                    comparison_warning = (
+                        "The Rewrite section comparison could not finish. "
+                        + _friendly_error(error)
+                    )
+    except Exception as error:
+        if draft:
+            detail = (
+                "The answer was drafted, but the author-voice rewrite did not finish. "
+                "Retry the message to complete the voice pass. " + _friendly_error(error)
+            )
+        else:
+            detail = _friendly_error(error)
+        raise HTTPException(status_code=502, detail=detail) from None
+    reply = reply.strip()
+    if not reply:
+        raise HTTPException(status_code=502, detail="The author-voice rewrite returned an empty reply. Please retry.")
+    result = {
+        "job_id": job_id,
+        "reply": reply,
+        "voice_applied": True,
+        "comparison_draft": draft if data.compare_document_rewrite else "",
+        "comparison_reply": comparison_reply,
+        "comparison_warning": comparison_warning,
+        "voice_warning": " ".join(voice_warnings).strip(),
+        "usage": _job_usage({"id": job_id, "billing_user_id": owner_id}),
+    }
+    if created_session:
+        billing.set_session_cookie(response, owner_id, request)
     return result
 
 
@@ -1054,6 +1528,204 @@ def rewrite_download(job_id: str, request: Request):
         content=job["result"],
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="{job["out_name"]}"'},
+    )
+
+
+@app.post("/document-rewrites", tags=["rewrite"], summary="Rewrite a whole document in the background")
+async def create_document_rewrite(
+    request: Request,
+    file: UploadFile = File(...),
+    sections_json: str = Form(..., max_length=2_000_000),
+    prompt_suffix: str = Form("", max_length=4000),
+    use_examples: bool = Form(False),
+    model: str | None = Form(None, max_length=160),
+):
+    _require_same_origin(request)
+    filename = Path(file.filename or "document.docx").name
+    file_format = Path(filename).suffix.lower().lstrip(".")
+    if file_format not in ("docx", "txt"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Whole-document rewriting with layout-preserving export currently supports "
+                "Word (.docx) and text (.txt). PDF layout needs a separate export path."
+            ),
+        )
+    source_bytes = await file.read(40_000_001)
+    if not source_bytes:
+        raise HTTPException(status_code=400, detail="The document is empty.")
+    if len(source_bytes) > 40_000_000:
+        raise HTTPException(status_code=413, detail="The document is larger than the 40 MB upload limit.")
+    if file_format == "docx":
+        try:
+            ghostwriter.parse.docx_stats(source_bytes)
+        except Exception:
+            raise HTTPException(status_code=400, detail="This is not a valid Word document.") from None
+    try:
+        sections = json.loads(sections_json)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="The document section list is invalid.") from None
+    if not isinstance(sections, list) or not sections or len(sections) > 500:
+        raise HTTPException(status_code=400, detail="The document must contain between 1 and 500 parts.")
+    normalized_sections = []
+    total_words = 0
+    for index, item in enumerate(sections):
+        if not isinstance(item, dict) or not isinstance(item.get("source"), str):
+            raise HTTPException(status_code=400, detail=f"Document part {index + 1} is invalid.")
+        source_text = item["source"].strip()
+        if not source_text:
+            raise HTTPException(status_code=400, detail=f"Document part {index + 1} is empty.")
+        part_words = len(re.findall(r"\S+", source_text))
+        if part_words > 1200:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Document part {index + 1} is too large. Split it into smaller parts and retry.",
+            )
+        total_words += part_words
+        blocks = item.get("blocks", [])
+        if not isinstance(blocks, list) or len(blocks) > 2000:
+            raise HTTPException(status_code=400, detail=f"Document part {index + 1} has an invalid layout map.")
+        normalized_blocks = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise HTTPException(status_code=400, detail=f"Document part {index + 1} has an invalid layout map.")
+            docx_index = block.get("docx_index")
+            if docx_index is not None and (not isinstance(docx_index, int) or docx_index < 0):
+                raise HTTPException(status_code=400, detail=f"Document part {index + 1} has an invalid paragraph index.")
+            normalized_blocks.append({
+                "docx_index": docx_index,
+                "text": str(block.get("text") or "")[:100_000],
+            })
+        normalized_sections.append({
+            "title": str(item.get("title") or f"Part {index + 1}")[:180],
+            "heading": bool(item.get("heading")),
+            "source": source_text,
+            "feedback": str(item.get("feedback") or "")[:2000],
+            "blocks": normalized_blocks,
+        })
+    if total_words > 50_000:
+        raise HTTPException(status_code=413, detail="Whole-document rewriting supports up to 50,000 words.")
+
+    owner_id, created_session = billing.session_user(request, create=True)
+    selected_model = (model or billing.default_rewrite_model()).strip()
+    if billing.enabled() and (
+        config.LLM_PROVIDER != "freemodel" or not billing.model_supported(selected_model)
+    ):
+        raise HTTPException(status_code=503, detail="Gemini 3.8 is not available in the rewrite service configuration.")
+    system_prompt = ghostwriter.style.normalize_prompt(ghostwriter.style.load_prompt())
+    if prompt_suffix.strip():
+        system_prompt += "\n\n" + ghostwriter.style.normalize_prompt(prompt_suffix.strip())
+    job_id = document_jobs.create_job(
+        owner_id=owner_id,
+        filename=filename,
+        file_format=file_format,
+        source_bytes=source_bytes,
+        system_prompt=system_prompt,
+        model=selected_model,
+        sections=normalized_sections,
+        use_examples=use_examples,
+    )
+    _schedule_document_job(job_id)
+    response = JSONResponse(status_code=202, content={"job_id": job_id, "status": "queued"})
+    if created_session:
+        billing.set_session_cookie(response, owner_id, request)
+    return response
+
+
+def _document_job_status(job):
+    parts = job["sections"]
+    completed = [part for part in parts if part["status"] == "completed"]
+    elapsed = document_jobs.elapsed_seconds(job)
+    durations = [float(part["elapsed_seconds"]) for part in completed if part["elapsed_seconds"] is not None]
+    remaining_count = sum(part["status"] != "completed" for part in parts)
+    eta = round((sum(durations) / len(durations)) * remaining_count) if durations else None
+    return {
+        "job_id": job["job_id"],
+        "filename": job["filename"],
+        "format": job["file_format"],
+        "status": "pausing" if job["status"] == "running" and job["pause_requested"] else job["status"],
+        "error": job["error"],
+        "current_part": (job["current_part"] + 1) if job["current_part"] is not None else None,
+        "completed_parts": len(completed),
+        "total_parts": len(parts),
+        "completed_words": sum(len(re.findall(r"\S+", part["rewritten_text"] or "")) for part in completed),
+        "elapsed_seconds": round(elapsed),
+        "estimated_remaining_seconds": eta,
+        "partial_export_ready": bool(completed),
+        "usage": _job_usage({"id": job["job_id"], "billing_user_id": job.get("owner_id")}),
+        "parts": [
+            {
+                "index": part["part_index"] + 1,
+                "title": part["title"],
+                "status": part["status"],
+                "rewritten_text": part["rewritten_text"],
+                "error": part["error"],
+                "attempts": part["attempts"],
+            }
+            for part in parts
+        ],
+    }
+
+
+@app.get("/document-rewrites/{job_id}", tags=["rewrite"], summary="Check whole-document rewrite progress")
+def document_rewrite_status(job_id: str, request: Request):
+    job = _owned_document_job(job_id, request)
+    return _document_job_status(job)
+
+
+@app.get("/document-rewrites", tags=["rewrite"], summary="List saved whole-document rewrite jobs")
+def list_document_rewrites(request: Request):
+    user_id, _ = billing.session_user(request, create=False)
+    return {"jobs": document_jobs.list_user_jobs(user_id)}
+
+
+@app.post("/document-rewrites/{job_id}/pause", tags=["rewrite"], summary="Pause after the current part")
+def pause_document_rewrite(job_id: str, request: Request):
+    _require_same_origin(request)
+    _owned_document_job(job_id, request)
+    if not document_jobs.pause_job(job_id):
+        raise HTTPException(status_code=409, detail="This document rewrite cannot be paused in its current state.")
+    return {"job_id": job_id, "status": document_jobs.get_job(job_id)["status"]}
+
+
+@app.post("/document-rewrites/{job_id}/resume", tags=["rewrite"], summary="Resume from the last completed part")
+def resume_document_rewrite(job_id: str, request: Request):
+    _require_same_origin(request)
+    _owned_document_job(job_id, request)
+    if not document_jobs.resume_job(job_id):
+        raise HTTPException(status_code=409, detail="This document rewrite is not paused or waiting to be retried.")
+    _schedule_document_job(job_id)
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.delete("/document-rewrites/{job_id}", tags=["rewrite"], summary="Remove a saved document rewrite")
+def delete_document_rewrite(job_id: str, request: Request):
+    _require_same_origin(request)
+    _owned_document_job(job_id, request)
+    try:
+        document_jobs.delete_job(job_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
+    return {"job_id": job_id, "deleted": True}
+
+
+@app.get("/document-rewrites/{job_id}/download", tags=["rewrite"], summary="Download the full or completed portion of a document")
+def download_document_rewrite(job_id: str, request: Request, partial: bool = False):
+    _owned_document_job(job_id, request)
+    job = document_jobs.get_job(job_id, include_source=True)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Document rewrite not found.")
+    try:
+        data, media_type, extension = document_export.export_document(job, partial=partial)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
+    source_stem = Path(job["filename"]).stem or "document"
+    suffix = "_partial_rewrite" if partial else "_rewritten"
+    filename = f"{source_stem}{suffix}{extension}"
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

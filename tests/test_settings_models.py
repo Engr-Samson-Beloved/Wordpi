@@ -17,8 +17,9 @@ class SettingsModelCatalogTests(unittest.TestCase):
 
         payload = {
             "data": [
-                {"id": "google/gemini-3.8-flash", "type": "chat"},
+                {"id": "gemini-3.8-flash", "type": "chat"},
                 {"id": "gpt-6-luna", "type": "chat"},
+                {"id": "gemini-4-carbon", "type": "chat"},
                 {"id": "grok-4.7", "type": "chat"},
                 {"id": "deepseek/deepseek-v4.1-flash", "type": "chat"},
                 {"id": "qwen/qwen3", "type": "chat"},
@@ -37,12 +38,7 @@ class SettingsModelCatalogTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             {model["id"] for model in response.json()["models"]},
-            {
-                "google/gemini-3.8-flash",
-                "gpt-6-luna",
-                "deepseek/deepseek-v4.1-flash",
-                "qwen/qwen3",
-            },
+            {"gemini-3.8-flash"},
         )
 
     def test_groq_catalog_returns_chat_models_but_omits_audio_models(self):

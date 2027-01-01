@@ -27,9 +27,7 @@ RETAIL_USD_PER_PACK = Decimal("11")
 MIN_TOPUP_NGN = 1_000
 SUPPORTED_MODEL_DEFAULT = "gemini-3.8-flash"
 MODEL_PLAN_TOKEN_RATES = {
-    "gpt-6-luna": (Decimal("1"), Decimal("1")),
     "gemini-3.8-flash": (Decimal("2"), Decimal("2")),
-    "gemini-4-carbon": (Decimal("2"), Decimal("2")),
 }
 ACCOUNT_SESSION_COOKIE = "wordpi_account_session"
 ACCOUNT_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -342,19 +340,12 @@ def shared_freemodel_key():
 
 
 def supported_model():
-    return os.getenv("WORDPI_BILLING_MODEL", SUPPORTED_MODEL_DEFAULT).strip()
+    return SUPPORTED_MODEL_DEFAULT
 
 
 def model_plan_token_rates(model):
     model = str(model or "").strip().lower()
-    if "grok" in model:
-        return None
-    rates = MODEL_PLAN_TOKEN_RATES.get(model)
-    if rates:
-        return rates
-    if model and model == supported_model().lower():
-        return Decimal("8.4"), Decimal("42")
-    return None
+    return MODEL_PLAN_TOKEN_RATES.get(model)
 
 
 def model_supported(model):
@@ -362,16 +353,12 @@ def model_supported(model):
 
 
 def default_rewrite_model():
-    preferred = "gpt-6-luna"
-    return preferred if model_supported(preferred) else supported_model()
+    return supported_model()
 
 
 def rewrite_model_options():
-    choices = (
-        ("gpt-6-luna", "Low burn"),
-        ("gemini-3.8-flash", "High burn"),
-    )
-    return [{"id": model, "label": label} for model, label in choices if model_supported(model)]
+    model = supported_model()
+    return [{"id": model, "label": "Gemini 3.8 Flash"}] if model_supported(model) else []
 
 
 def public_status():
@@ -1289,7 +1276,10 @@ def request_context():
 
 
 def request_model(default_model=None):
-    return _session_model.get() or default_model or supported_model()
+    selected = _session_model.get() or default_model or supported_model()
+    if enabled() and not model_supported(selected):
+        return supported_model()
+    return selected
 
 
 def reserved_units_for_job(job_id):
@@ -1336,8 +1326,8 @@ def reserve_request(user_id, job_id, model, input_chars, max_output_tokens):
     _release_stale_reservations(user_id)
     _apply_due_daily_refill(user_id)
     input_rate, output_rate = model_plan_token_rates(model)
-    chars_per_token = Decimal("3.0") if model == "gpt-6-luna" else Decimal("2.5")
-    output_safety_factor = Decimal("1.1") if model == "gpt-6-luna" else Decimal("1.5")
+    chars_per_token = Decimal("2.5")
+    output_safety_factor = Decimal("1.5")
     input_bound = (Decimal(max(0, int(input_chars))) / chars_per_token).to_integral_value(rounding=ROUND_CEILING)
     output_bound = Decimal(max(0, int(max_output_tokens)))
     reserve_estimate = input_bound * input_rate + output_bound * output_rate * output_safety_factor

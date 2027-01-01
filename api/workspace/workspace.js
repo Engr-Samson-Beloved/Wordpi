@@ -7,14 +7,16 @@
   const state = {
     document: null, selected: 0, database: null, storageAvailable: true,
     textMode: 'changes', previewMode: 'original', passage: null, rewriteModel: '',
-    feedbackCandidate: null, feedbackSelection: null, billing: null, page: 'review'
+    feedbackCandidate: null, feedbackSelection: null, billing: null, accountNotice: '', walletError: '', page: 'review',
+    chatMessages: [], chatStorageKey: '', chatLoading: false, chatComparePending: false, chatError: '', chatGeneration: 0,
+    clearedDocumentIds: new Set()
   };
   let saveTimer;
   let toastTimer;
   let dragDepth = 0;
   let previewGeneration = 0;
   let previewCleanup = [];
-  let activeModelMenuTrigger = null;
+  const documentRewritePolls = new Map();
 
   const words = text => (text.trim().match(/\S+/g) || []).length;
   const number = value => String(value).padStart(2, '0');
@@ -22,86 +24,70 @@
   const ngn = value => '₦' + Number(value || 0).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const count = value => Number(value || 0).toLocaleString('en-NG');
   const pi = value => Number(value || 0).toLocaleString('en-NG', { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + ' PI';
-  const piTokens = units => count(units) + ' PI tokens';
+  const piFromUnits = units => pi(Number(units || 0) / 1000);
 
   function showWalletBalance(wallet) {
     const button = byId('wallet-button');
     if (!button) return;
+    const summary = byId('wallet-summary');
     if (!state.billing || !state.billing.enabled) {
-      button.textContent = 'Wallet · unavailable';
-      button.title = 'Prepaid checkout is not configured. Local rewrites remain available.';
+      if (summary) summary.textContent = 'Usage tracking available';
+      button.title = 'Top-ups are not available. Rewrite usage can still be tracked.';
+      button.setAttribute('aria-label', 'Open wallet and usage details');
       return;
     }
     const units = wallet?.balance_units ?? Math.round(Number(wallet?.balance_pi || 0) * 1000);
     const reserved = Number(wallet?.reserved_units || 0);
-    button.textContent = 'Wallet · ' + count(units) + ' PI · ' + ngn(wallet?.balance_ngn) + (reserved ? ' available' : '');
-    button.title = piTokens(units) + ' available · ' + ngn(wallet?.balance_ngn) + ' Naira value' +
-      (reserved ? ' · ' + piTokens(reserved) + ' temporarily reserved during an active rewrite, not yet final usage' : '');
+    if (summary) summary.textContent = piFromUnits(units) + ' available';
+    button.title = piFromUnits(units) + ' available · ' + ngn(wallet?.balance_ngn) + ' Naira value' +
+      (reserved ? ' · ' + piFromUnits(reserved) + ' temporarily reserved during an active rewrite, not yet final usage' : '');
+    button.setAttribute('aria-label', 'Open wallet. ' + piFromUnits(units) + ' available, valued at ' + ngn(wallet?.balance_ngn) + '.');
+  }
+
+  function updateSidebarAccount(status, unavailable = false) {
+    const name = byId('sidebar-account-name');
+    const detail = byId('sidebar-account-status');
+    const button = byId('account-button');
+    if (!name || !detail || !button) return;
+    const account = status?.account || {};
+    if (unavailable) {
+      name.textContent = account.authenticated ? (account.email || 'WordPiLot account') : 'WordPiLot account';
+      detail.textContent = 'Account status unavailable';
+      button.textContent = 'Account';
+      button.title = 'Open your WordPiLot account and retry the status check.';
+    } else if (status?.enabled && status?.accounts_enabled && account.authenticated) {
+      name.textContent = account.email || 'WordPiLot account';
+      detail.textContent = account.account_id ? 'WordPiLot ID · ' + account.account_id : 'Signed in';
+      button.textContent = 'Account';
+      button.title = 'View your WordPiLot account or sign out.';
+    } else if (status?.enabled && status?.accounts_enabled && account.pending_confirmation) {
+      name.textContent = 'Confirm your email';
+      detail.textContent = account.email || 'Check your inbox';
+      button.textContent = 'Continue';
+      button.title = 'Continue account setup after confirming your email.';
+    } else if (status?.enabled && status?.accounts_enabled) {
+      name.textContent = 'WordPiLot account';
+      detail.textContent = 'Sign in or create an account';
+      button.textContent = 'Sign in';
+      button.title = 'Create an account or sign in to WordPiLot.';
+    } else {
+      name.textContent = 'WordPiLot account';
+      detail.textContent = 'Sign-in is not configured';
+      button.textContent = 'Account';
+      button.title = 'View WordPiLot account availability.';
+    }
+    button.setAttribute('aria-label', button.textContent + '. ' + name.textContent + '. ' + detail.textContent + '.');
   }
 
   function showRewriteModels(status) {
-    const menus = Array.from(document.querySelectorAll('.rewrite-model-menu'));
     const models = status?.enabled && Array.isArray(status?.rewrite_models) ? status.rewrite_models : [];
-    if (!menus.length || !models.length) {
-      if (!models.length) state.rewriteModel = '';
-      menus.forEach(menu => { menu.replaceChildren(); menu.hidden = true; });
-      return;
-    }
-    const accountId = status.account?.account_id || 'browser';
-    const storageKey = 'wordpi-rewrite-model:' + accountId;
-    let savedModel = '';
-    try { savedModel = localStorage.getItem(storageKey) || ''; } catch (_) {}
-    const preferred = savedModel || status.default_rewrite_model || models[0].id;
-    const selectedModel = models.some(model => model.id === preferred)
-      ? preferred : models.some(model => model.id === status.default_rewrite_model)
-        ? status.default_rewrite_model : models[0].id;
-    state.rewriteModel = selectedModel;
-    menus.forEach(menu => {
-      const wasOpen = !menu.hidden;
-      menu.replaceChildren(...models.map(model => {
-        const option = document.createElement('button');
-        option.type = 'button';
-        option.className = 'rewrite-model-option';
-        option.setAttribute('role', 'menuitemradio');
-        option.setAttribute('aria-checked', String(model.id === selectedModel));
-        option.dataset.modelId = model.id;
-        option.textContent = model.label || 'High burn';
-        return option;
-      }));
-      menu.hidden = !wasOpen;
-      menu.closest('.rewrite-action-menu')?.querySelector('.rewrite-model-trigger')
-        ?.setAttribute('aria-expanded', String(wasOpen));
-    });
-  }
-
-  function closeRewriteModelMenu(restoreFocus = false) {
-    document.querySelectorAll('.rewrite-model-menu').forEach(menu => { menu.hidden = true; });
-    document.querySelectorAll('.rewrite-model-trigger').forEach(trigger => trigger.setAttribute('aria-expanded', 'false'));
-    const trigger = activeModelMenuTrigger;
-    activeModelMenuTrigger = null;
-    if (restoreFocus && trigger) trigger.focus();
-  }
-
-  function selectRewriteModel(modelId) {
-    const available = state.billing?.rewrite_models || [];
-    if (!available.some(model => model.id === modelId)) return;
-    state.rewriteModel = modelId;
-    const accountId = state.billing?.account?.account_id || 'browser';
-    try { localStorage.setItem('wordpi-rewrite-model:' + accountId, modelId); } catch (_) {}
-    showRewriteModels(state.billing);
-    closeRewriteModelMenu();
-  }
-
-  function selectedBurnLabel() {
-    const models = state.billing?.rewrite_models || [];
-    return models.find(model => model.id === state.rewriteModel)?.label || 'Low burn';
+    state.rewriteModel = models.some(model => model.id === 'gemini-3.8-flash')
+      ? 'gemini-3.8-flash' : '';
   }
 
   function setRewriteActionLabel(button, actionText, iconName) {
     if (!button) return;
-    const canChooseBurn = state.billing?.enabled && state.billing?.rewrite_models?.length;
-    const burn = canChooseBurn ? ' <span class="rewrite-burn-label">' + selectedBurnLabel() + '</span><span class="rewrite-model-chevron" aria-hidden="true">▾</span>' : '';
-    button.innerHTML = icon(iconName) + actionText + burn;
+    button.innerHTML = icon(iconName) + actionText;
   }
 
   function runRewriteAction(action) {
@@ -118,14 +104,22 @@
   async function refreshWallet() {
     try {
       const response = await fetch('/billing/status', { cache: 'no-store' });
-      if (!response.ok) return;
+      if (!response.ok) throw new Error('Wallet status is unavailable.');
       state.billing = await response.json();
+      state.walletError = '';
       showWalletBalance(state.billing.wallet);
+      updateSidebarAccount(state.billing);
       showRewriteModels(state.billing);
-      byId('settings-button').hidden = Boolean(state.billing.enabled);
     } catch (_) {
+      state.walletError = 'Wallet status could not be refreshed.';
+      updateSidebarAccount(state.billing, true);
       const button = byId('wallet-button');
-      if (button) button.textContent = 'Wallet · offline';
+      if (button) {
+        const summary = byId('wallet-summary');
+        if (summary) summary.textContent = 'Balance unavailable';
+        button.title = 'The wallet could not be reached. Click to try again.';
+        button.setAttribute('aria-label', 'Open wallet. Balance unavailable.');
+      }
     }
   }
 
@@ -137,14 +131,14 @@
     meter.hidden = !visible;
     if (!visible) return;
     if (!usage) {
-      meter.textContent = 'PI usage updates as each rewrite step finishes. The word count appears when the rewrite is ready.';
+      meter.textContent = 'Usage updates while the rewrite runs.';
       return;
     }
     if (!usage.calls) {
       meter.textContent = section.status === 'generating'
         ? (usage.reserved_pi_tokens
-          ? piTokens(usage.reserved_pi_tokens) + ' temporarily reserved. Final PI usage will update when this rewrite step finishes.'
-          : 'PI usage updates as each rewrite step finishes. The word count appears when the rewrite is ready.')
+          ? 'About ' + piFromUnits(usage.reserved_pi_tokens) + ' held for this rewrite. Final usage appears when it finishes.'
+          : 'Usage updates while the rewrite runs.')
         : 'No PI usage was recorded for this rewrite.';
       return;
     }
@@ -162,16 +156,17 @@
     const usedPi = Number(usage.pi_used || 0);
     const usedUnits = usage.pi_tokens_used ?? Math.round(usedPi * 1000);
     const value = ngn(usage.charge_ngn);
-    parts.push((usage.cost_estimated ? 'Estimated ' : '') + piTokens(usedUnits) + (usage.enabled ? ' burned' : ' used'));
-    parts.push((usage.cost_estimated ? 'about ' : '') + value);
-    if (Number(usage.reserved_pi_tokens || 0) > 0) {
-      parts.push(piTokens(usage.reserved_pi_tokens) + ' temporarily reserved');
-    }
     if (usage.enabled) {
-      parts.push('balance ' + piTokens(usage.wallet_balance_units ?? Math.round(Number(usage.wallet_balance_pi || 0) * 1000)) +
-        ' (' + ngn(usage.wallet_balance_ngn) + ')');
+      parts.push((usage.cost_estimated ? 'Estimated usage ' : 'Used ') + piFromUnits(usedUnits));
+      parts.push((usage.cost_estimated ? 'about ' : '') + value);
+    } else {
+      parts.push('Estimated ' + piFromUnits(usedUnits));
+      parts.push('about ' + value);
+      parts.push('no balance deducted');
     }
-    else parts.push('tracking only · no balance deducted');
+    if (Number(usage.reserved_pi_tokens || 0) > 0) {
+      parts.push(piFromUnits(usage.reserved_pi_tokens) + ' held');
+    }
     meter.textContent = parts.join(' · ');
   }
 
@@ -195,7 +190,7 @@
       const usage = await response.json();
       const button = byId('usage-button');
       button.hidden = !usage.tracked;
-      button.textContent = 'Today · ' + piTokens(usage.pi_tokens_used ?? Math.round(Number(usage.pi_used || 0) * 1000)) + ' · ' + count(usage.words_generated) + ' words';
+      button.textContent = 'Today · ' + piFromUnits(usage.pi_tokens_used ?? Math.round(Number(usage.pi_used || 0) * 1000)) + ' · ' + count(usage.words_generated) + ' words';
       button.title = (usage.cost_estimated ? 'Estimated value ' : 'Usage value ') + ngn(usage.ngn_value) + '. Click to refresh.';
     } catch (_) {}
   }
@@ -251,7 +246,7 @@
   }
 
   async function saveDocument(doc) {
-    if (!doc) return;
+    if (!doc || state.clearedDocumentIds.has(doc.id)) return;
     doc.updatedAt = Date.now();
     try {
       await databaseRequest('readwrite', store => store.put(doc));
@@ -259,12 +254,12 @@
         try { localStorage.setItem('ghostwriter-current-document', doc.id); } catch (_) {}
       }
       state.storageAvailable = true;
-      byId('storage-label').textContent = 'Saved in this browser';
-      byId('save-state').textContent = 'Changes are saved in this browser';
+      byId('storage-label').textContent = 'On this device';
+      byId('save-state').textContent = 'Saved on this device';
     } catch (_) {
       state.storageAvailable = false;
       byId('storage-label').textContent = 'Storage unavailable';
-      byId('save-state').textContent = 'Changes are kept for this session only';
+      byId('save-state').textContent = 'Saved for this session only';
     }
   }
 
@@ -274,9 +269,32 @@
     saveTimer = setTimeout(() => saveDocument(doc), 250);
   }
 
-  function sectionFrom(title, blocks) {
+  async function clearWorkspaceStorage() {
+    const issues = [];
+    try {
+      if (!state.database) await openDatabase();
+      if (state.database) await databaseRequest('readwrite', store => store.clear());
+      else issues.push('saved documents');
+    } catch (_) {
+      issues.push('saved documents');
+    }
+    try {
+      const remove = ['ghostwriter-current-document'];
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index);
+        if (key && key.startsWith('wordpilots-author-chat-v1:')) remove.push(key);
+      }
+      remove.forEach(key => localStorage.removeItem(key));
+    } catch (_) {
+      issues.push('saved chat history');
+    }
+    return issues;
+  }
+
+  function sectionFrom(title, blocks, heading = false) {
     return {
       title,
+      heading,
       blocks,
       source: blocks.map(block => block.text).join('\n\n'),
       status: 'pending',
@@ -293,13 +311,14 @@
   function createSections(blocks) {
     const sections = [];
     let title = 'Opening section';
+    let titleIsHeading = false;
     let current = [];
     let part = 0;
     let count = 0;
     function flush() {
       if (!current.length) return;
       part += 1;
-      sections.push(sectionFrom(title + (part > 1 ? ' · Part ' + part : ''), current));
+      sections.push(sectionFrom(title + (part > 1 ? ' · Part ' + part : ''), current, titleIsHeading && part === 1));
       current = [];
       count = 0;
     }
@@ -322,6 +341,7 @@
       if (block.kind === 'heading') {
         flush();
         title = block.text.slice(0, 110);
+        titleIsHeading = true;
         part = 0;
         continue;
       }
@@ -361,6 +381,228 @@
       selected: 0,
       updatedAt: Date.now()
     };
+  }
+
+  async function openSampleDocument() {
+    await saveDocument(state.document);
+    state.document = sampleDocument();
+    state.selected = 0;
+    state.passage = null;
+    showReviewWorkspace();
+    await saveDocument(state.document);
+    notify('Sample opened. Review each part to see how WordPiLot works.');
+  }
+
+  function showCreateDocument() {
+    const content = openDialog('Create document');
+    content.className = 'create-document-form';
+    const form = document.createElement('form');
+    form.className = 'create-document-form-inner';
+    let mode = 'ai';
+    const modes = document.createElement('div');
+    modes.className = 'create-document-modes';
+    const aiMode = document.createElement('button');
+    aiMode.className = 'create-document-mode is-selected';
+    aiMode.type = 'button';
+    aiMode.textContent = 'Create with AI';
+    const manualMode = document.createElement('button');
+    manualMode.className = 'create-document-mode';
+    manualMode.type = 'button';
+    manualMode.textContent = 'Start from my text';
+    modes.append(aiMode, manualMode);
+
+    const titleLabel = document.createElement('label');
+    titleLabel.className = 'create-document-field';
+    titleLabel.textContent = 'Document title';
+    const titleInput = document.createElement('input');
+    titleInput.name = 'title';
+    titleInput.type = 'text';
+    titleInput.maxLength = 160;
+    titleInput.placeholder = 'For example, The role of digital learning';
+    titleInput.required = true;
+    titleLabel.append(titleInput);
+
+    const aiPanel = document.createElement('div');
+    aiPanel.className = 'create-document-panel';
+    const topicLabel = document.createElement('label');
+    topicLabel.className = 'create-document-field';
+    topicLabel.textContent = 'What should the document cover?';
+    const topicInput = document.createElement('textarea');
+    topicInput.name = 'topic';
+    topicInput.rows = 4;
+    topicInput.maxLength = 6000;
+    topicInput.placeholder = 'Describe the topic, purpose, and points you want included.';
+    topicInput.required = true;
+    topicLabel.append(topicInput);
+    const audienceLabel = document.createElement('label');
+    audienceLabel.className = 'create-document-field';
+    audienceLabel.textContent = 'Who is it for?';
+    const audienceInput = document.createElement('input');
+    audienceInput.name = 'audience';
+    audienceInput.maxLength = 1200;
+    audienceInput.placeholder = 'Optional';
+    audienceLabel.append(audienceInput);
+    const instructionsLabel = document.createElement('label');
+    instructionsLabel.className = 'create-document-field';
+    instructionsLabel.textContent = 'Extra instructions';
+    const instructionsInput = document.createElement('textarea');
+    instructionsInput.name = 'instructions';
+    instructionsInput.rows = 3;
+    instructionsInput.maxLength = 4000;
+    instructionsInput.placeholder = 'Optional · include facts, sections, or points to emphasize.';
+    instructionsLabel.append(instructionsInput);
+    const lengthLabel = document.createElement('label');
+    lengthLabel.className = 'create-document-field';
+    lengthLabel.textContent = 'Approximate length';
+    const lengthInput = document.createElement('select');
+    lengthInput.name = 'target_words';
+    [['300', 'About 300 words'], ['600', 'About 600 words'], ['900', 'About 900 words']].forEach(([value, label]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      if (value === '600') option.selected = true;
+      lengthInput.append(option);
+    });
+    lengthLabel.append(lengthInput);
+    aiPanel.append(titleLabel, topicLabel, audienceLabel, instructionsLabel, lengthLabel);
+
+    const manualPanel = document.createElement('div');
+    manualPanel.className = 'create-document-panel';
+    manualPanel.hidden = true;
+    const manualTitleLabel = document.createElement('label');
+    manualTitleLabel.className = 'create-document-field';
+    manualTitleLabel.textContent = 'Document title';
+    const manualTitleInput = document.createElement('input');
+    manualTitleInput.name = 'manual-title';
+    manualTitleInput.type = 'text';
+    manualTitleInput.maxLength = 160;
+    manualTitleInput.placeholder = 'Untitled draft';
+    manualTitleLabel.append(manualTitleInput);
+    const draftLabel = document.createElement('label');
+    draftLabel.className = 'create-document-field';
+    draftLabel.textContent = 'Start writing';
+    const draftInput = document.createElement('textarea');
+    draftInput.name = 'draft';
+    draftInput.rows = 9;
+    draftInput.placeholder = 'Type or paste your first draft here…';
+    draftLabel.append(draftInput);
+    manualPanel.append(manualTitleLabel, draftLabel);
+
+    const note = document.createElement('p');
+    note.className = 'create-document-note';
+    note.textContent = 'AI drafts follow the saved author voice. Generated documents are saved in this browser.' + authorRuntimeHint();
+    const actions = document.createElement('div');
+    actions.className = 'create-document-actions';
+    const cancel = document.createElement('button');
+    cancel.className = 'button secondary';
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', () => byId('dialog').close());
+    const create = document.createElement('button');
+    create.className = 'button primary';
+    create.type = 'submit';
+    create.textContent = 'Generate document';
+    actions.append(cancel, create);
+    form.append(modes, aiPanel, manualPanel, note, actions);
+    const setMode = nextMode => {
+      mode = nextMode;
+      const useAi = mode === 'ai';
+      aiPanel.hidden = !useAi;
+      manualPanel.hidden = useAi;
+      topicInput.required = useAi;
+      manualTitleInput.required = !useAi;
+      draftInput.required = !useAi;
+      aiMode.classList.toggle('is-selected', useAi);
+      manualMode.classList.toggle('is-selected', !useAi);
+      create.textContent = useAi ? 'Generate document' : 'Create draft';
+      note.textContent = useAi
+        ? 'The draft follows the saved author voice. Generated text is saved in this browser.' + authorRuntimeHint()
+        : 'Your draft is saved on this device. You can rewrite and refine it in the workspace.';
+    };
+    aiMode.addEventListener('click', () => setMode('ai'));
+    manualMode.addEventListener('click', () => setMode('manual'));
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (mode === 'manual') {
+        const title = manualTitleInput.value.trim();
+        const text = draftInput.value.trim();
+        if (!title || !text) return;
+        byId('dialog').close();
+        await createDocumentFromScratch(title, text);
+        return;
+      }
+      const title = titleInput.value.trim();
+      const topic = topicInput.value.trim();
+      if (!title || !topic) return;
+      create.disabled = true;
+      cancel.disabled = true;
+      note.classList.remove('is-error');
+      note.textContent = 'Creating a draft in the saved author voice…';
+      try {
+        const result = await requestAuthorDocument({
+          title,
+          topic,
+          audience: audienceInput.value.trim(),
+          instructions: instructionsInput.value.trim(),
+          target_words: Number(lengthInput.value)
+        });
+        if (!result.text || !result.text.trim()) throw new Error('The model returned an empty document. Please retry.');
+        byId('dialog').close();
+        await createDocumentFromScratch(title, result.text, result.usage);
+      } catch (error) {
+        note.classList.add('is-error');
+        note.textContent = error.message || 'The document could not be created. Please retry.';
+      } finally {
+        create.disabled = false;
+        cancel.disabled = false;
+      }
+    });
+    content.append(form);
+    titleInput.focus();
+  }
+
+  async function requestAuthorDocument(data) {
+    const response = await fetch('/author/document', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.detail || 'The document could not be created. Please retry.');
+    return result;
+  }
+
+  async function createDocumentFromScratch(title, text, usageInfo = null) {
+    const sections = createSections(readPlainText(text));
+    if (!sections.length) {
+      notify('Add some text to start your document.');
+      return;
+    }
+    await saveDocument(state.document);
+    const doc = {
+      id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random(),
+      title,
+      fileName: title + '.txt',
+      format: 'txt',
+      createdFromScratch: true,
+      creationUsage: usageInfo,
+      sample: false,
+      sections,
+      selected: 0,
+      updatedAt: Date.now()
+    };
+    state.document = doc;
+    state.selected = 0;
+    state.passage = null;
+    showReviewWorkspace();
+    await saveDocument(doc);
+    if (usageInfo) {
+      const usageText = authorChatUsageText(usageInfo);
+      if (state.billing?.enabled) await refreshWallet();
+      notify('Draft created and saved on this device.' + (usageText ? ' ' + usageText + '.' : ''));
+    } else {
+      notify('Draft created and saved on this device.');
+    }
   }
 
   function parseWordText(paragraph) {
@@ -500,7 +742,7 @@
         title: file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '),
         fileName: file.name,
         format: extension,
-        originalBytes: ['docx', 'pdf'].includes(extension) ? buffer : null,
+        originalBytes: buffer,
         sample: false,
         sections,
         selected: 0,
@@ -565,14 +807,19 @@
   function renderOutline(doc) {
     const approved = approvedCount(doc);
     byId('outline-name').textContent = doc.title;
-    byId('outline-count').textContent = approved + ' / ' + doc.sections.length;
+    byId('outline-count').textContent = approved + ' of ' + doc.sections.length;
+    byId('outline-count').setAttribute('aria-label', approved + ' of ' + doc.sections.length + ' parts approved');
+    byId('outline-progress').hidden = false;
+    byId('progress-track').hidden = false;
     byId('progress-fill').style.width = (100 * approved / doc.sections.length) + '%';
+    byId('outline-empty').hidden = true;
     const list = byId('outline-list');
     list.replaceChildren();
     doc.sections.forEach((section, index) => {
       const button = document.createElement('button');
       button.className = 'outline-item' + (index === state.selected ? ' selected' : '');
       if (index === state.selected) button.setAttribute('aria-current', 'true');
+      button.setAttribute('aria-label', 'Part ' + (index + 1) + ' of ' + doc.sections.length + ': ' + section.title + ', ' + statusLabel(section.status));
       const marker = document.createElement('span');
       marker.className = 'outline-index' + (section.status === 'approved' ? ' approved' : '');
       if (section.status === 'approved') marker.innerHTML = icon('check');
@@ -831,7 +1078,7 @@
           record.status = 'repaired';
           await saveDocument(doc);
           if (state.document === doc) render();
-          notify('Selected passage rewritten. Review the new version.');
+          notify('Selected text rewritten. Review the new version.');
           return;
         }
         if (result.status !== 'running') throw new Error(result.error || 'The repair was interrupted.');
@@ -916,18 +1163,321 @@
     target.textContent = flags.length ? flags.join(' · ') + '. Review before approving.' : 'Basic number and citation checks found no differences. Review meaning and voice before approving.';
   }
 
+  function shortDuration(seconds) {
+    if (!Number.isFinite(Number(seconds))) return '';
+    const total = Math.max(0, Math.round(Number(seconds)));
+    if (total < 60) return total + ' sec';
+    const minutes = Math.floor(total / 60);
+    const remaining = total % 60;
+    if (minutes < 60) return minutes + ' min' + (remaining ? ' ' + remaining + ' sec' : '');
+    const hours = Math.floor(minutes / 60);
+    return hours + ' hr ' + (minutes % 60) + ' min';
+  }
+
+  function fullRewriteSupported(doc) {
+    return Boolean(doc && !doc.sample && doc.originalBytes && ['docx', 'txt'].includes(doc.format));
+  }
+
+  function renderFullRewrite(doc) {
+    const supported = fullRewriteSupported(doc);
+    const start = byId('full-rewrite-start');
+    const capability = byId('full-rewrite-capability-note');
+    start.disabled = !supported;
+    capability.hidden = supported;
+    capability.textContent = doc?.format === 'pdf'
+      ? 'PDF files can still be reviewed part by part. Whole-document processing will be enabled after WordPiLot has a layout-safe PDF export path.'
+      : 'Open a Word (.docx) or text (.txt) file to use the background whole-document rewrite.';
+    const job = doc?.fullRewrite;
+    const panel = byId('full-rewrite-panel');
+    panel.hidden = !job;
+    if (!job) return;
+    const status = job.status || 'queued';
+    const completed = Number(job.completed_parts || 0);
+    const total = Number(job.total_parts || doc.sections.length || 0);
+    const progress = total ? Math.round(100 * completed / total) : 0;
+    byId('full-rewrite-progress-fill').style.width = progress + '%';
+    byId('full-rewrite-progress').setAttribute('aria-valuenow', String(progress));
+    const statusPill = byId('full-rewrite-status');
+    statusPill.className = 'status-pill' + (['failed', 'paused'].includes(status) ? ' review' : '');
+    statusPill.replaceChildren();
+    const dot = document.createElement('span');
+    dot.className = 'status-dot';
+    const statusLabels = {
+      starting: 'Starting', queued: 'Queued', running: 'Rewriting', pausing: 'Finishing part',
+      paused: 'Paused', failed: 'Stopped safely', completed: 'Complete'
+    };
+    statusPill.append(dot, document.createTextNode(statusLabels[status] || status));
+    const details = [count(completed) + ' of ' + count(total) + ' parts complete'];
+    if (Number(job.completed_words || 0)) details.push(count(job.completed_words) + ' rewritten words');
+    if (Number.isFinite(Number(job.elapsed_seconds))) details.push(shortDuration(job.elapsed_seconds) + ' elapsed');
+    if (job.estimated_remaining_seconds !== null && job.estimated_remaining_seconds !== undefined &&
+      Number.isFinite(Number(job.estimated_remaining_seconds))) details.push('about ' + shortDuration(job.estimated_remaining_seconds) + ' remaining');
+    const usage = job.usage;
+    if (usage?.calls) {
+      const burnLabel = usage.enabled ? 'Burned ' : 'Estimated ';
+      details.push(burnLabel + piFromUnits(usage.pi_tokens_used) + ' · ' + ngn(usage.charge_ngn));
+      if (usage.enabled && Number.isFinite(Number(usage.wallet_balance_ngn))) {
+        showWalletBalance({
+          balance_ngn: usage.wallet_balance_ngn,
+          balance_units: usage.wallet_balance_units,
+          reserved_units: usage.wallet_reserved_units
+        });
+      }
+    }
+    if (status === 'starting') details.push('Uploading the source and saving the job.');
+    else if (status === 'queued') details.push('The background worker is preparing the next part.');
+    else if (status === 'running') details.push('Working on part ' + (job.current_part || Math.min(completed + 1, total)) + '.');
+    else if (status === 'pausing') details.push('The current part will finish and save before the pause.');
+    else if (status === 'paused') details.push('Your completed parts are saved. Resume whenever you are ready.');
+    else if (status === 'failed') details.push(job.error || 'The last part stopped. Completed work is still available.');
+    else if (status === 'completed') details.push('All parts are saved. Download the rewritten file in its original format.');
+    if (job.connectionLost) details.push('Connection interrupted. Reconnecting to the saved job…');
+    byId('full-rewrite-summary').textContent = details.join(' · ');
+    byId('full-rewrite-pause').hidden = !['queued', 'running'].includes(status) || !doc.fullRewriteJobId;
+    byId('full-rewrite-resume').hidden = !['paused', 'failed'].includes(status) || !doc.fullRewriteJobId;
+    const partialButton = byId('full-rewrite-export-partial');
+    partialButton.hidden = !doc.fullRewriteJobId || status === 'completed';
+    partialButton.textContent = completed ? 'Export completed work' : 'Export original document';
+    byId('full-rewrite-export').hidden = status !== 'completed' || !doc.fullRewriteJobId;
+    byId('full-rewrite-delete').hidden = !doc.fullRewriteJobId || ['queued', 'running', 'pausing'].includes(status);
+    const list = byId('full-rewrite-parts');
+    list.replaceChildren();
+    (job.parts || []).forEach(part => {
+      const row = document.createElement('div');
+      row.className = 'full-rewrite-part' + (part.status === 'completed' ? ' is-completed' : part.status === 'failed' ? ' is-failed' : part.status === 'running' ? ' is-running' : '');
+      const detail = document.createElement('div');
+      const title = document.createElement('strong');
+      title.textContent = part.index + '. ' + part.title;
+      const note = document.createElement('small');
+      const labels = { pending: 'Waiting', running: 'Rewriting now', completed: 'Saved', failed: 'Stopped' };
+      note.textContent = labels[part.status] || part.status;
+      if (part.error) note.textContent += ' · ' + part.error;
+      detail.append(title, note);
+      row.append(detail);
+      if (part.status === 'completed' && part.rewritten_text) {
+        const review = document.createElement('button');
+        review.className = 'button secondary compact';
+        review.type = 'button';
+        review.textContent = 'Review part';
+        review.addEventListener('click', () => openFullRewritePart(doc, part));
+        row.append(review);
+      }
+      list.append(row);
+    });
+  }
+
+  function openFullRewritePart(doc, part) {
+    const index = Number(part.index) - 1;
+    const section = doc.sections[index];
+    if (!section || !part.rewritten_text) return;
+    let versionIndex = section.versions.findIndex(item => item.fullRewriteJobId === doc.fullRewriteJobId);
+    if (versionIndex < 0) {
+      section.versions.push({
+        text: part.rewritten_text,
+        generated: part.rewritten_text,
+        generatedWords: words(part.rewritten_text),
+        kind: 'rewrite', scope: 'full-document', fullRewriteJobId: doc.fullRewriteJobId,
+        feedbackIds: [], feedback: '', createdAt: Date.now()
+      });
+      versionIndex = section.versions.length - 1;
+    }
+    section.versionIndex = versionIndex;
+    section.status = 'review';
+    state.document = doc;
+    selectSection(index);
+  }
+
+  async function downloadDocumentRewrite(doc, partial) {
+    if (!doc.fullRewriteJobId) return;
+    const button = partial ? byId('full-rewrite-export-partial') : byId('full-rewrite-export');
+    button.disabled = true;
+    try {
+      const url = '/document-rewrites/' + encodeURIComponent(doc.fullRewriteJobId) + '/download' +
+        (partial ? '?partial=true' : '');
+      const response = await fetch(url);
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.detail || 'The document could not be exported.');
+      }
+      const fallback = (doc.fileName || 'document').replace(/\.[^.]+$/, '') + (partial ? '_partial_rewrite' : '_rewritten') + '.' + doc.format;
+      download(await response.blob(), fallback);
+      notify(partial ? 'Available document downloaded.' : 'Rewritten document downloaded.');
+    } catch (error) {
+      notify(error.message || 'The document could not be exported.');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function pollFullDocumentRewrite(doc) {
+    const jobId = doc.fullRewriteJobId;
+    if (!jobId) return;
+    if (documentRewritePolls.has(jobId)) return documentRewritePolls.get(jobId);
+    const polling = (async () => {
+      while (doc.fullRewriteJobId === jobId) {
+        try {
+          const response = await fetch('/document-rewrites/' + encodeURIComponent(jobId), { cache: 'no-store' });
+          if (!response.ok) {
+            const result = await response.json().catch(() => ({}));
+            if (response.status === 404 || response.status === 401) {
+              doc.fullRewrite = { ...(doc.fullRewrite || {}), status: 'failed', error: result.detail || 'This rewrite job is not available in this session.' };
+              await saveDocument(doc);
+              if (state.document === doc) render();
+              return;
+            }
+            throw new Error(result.detail || 'Connection interrupted. Reconnecting…');
+          }
+          doc.fullRewrite = await response.json();
+          doc.fullRewrite.connectionLost = false;
+          await saveDocument(doc);
+          if (state.document === doc) render();
+          if (['completed', 'failed', 'paused'].includes(doc.fullRewrite.status)) break;
+        } catch (_) {
+          if (state.document === doc && doc.fullRewrite) {
+            doc.fullRewrite.connectionLost = true;
+            render();
+          }
+        }
+        await delay(2500);
+      }
+      refreshUsage();
+      refreshWallet();
+    })();
+    documentRewritePolls.set(jobId, polling);
+    try {
+      await polling;
+    } finally {
+      if (documentRewritePolls.get(jobId) === polling) documentRewritePolls.delete(jobId);
+    }
+  }
+
+  async function startFullDocumentRewrite() {
+    const doc = state.document;
+    if (!fullRewriteSupported(doc)) return;
+    const button = byId('full-rewrite-start');
+    button.disabled = true;
+    doc.fullRewrite = { status: 'starting', total_parts: doc.sections.length, completed_parts: 0, parts: [] };
+    render();
+    await saveDocument(doc);
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([doc.originalBytes]), doc.fileName || 'document.' + doc.format);
+      let promptSuffix = '';
+      if (byId('use-examples').checked) {
+        const examples = doc.sections.filter(section => {
+          const version = section.versions[section.versionIndex];
+          return section.status === 'approved' && version && version.kind !== 'original';
+        }).slice(-1);
+        if (examples.length) {
+          promptSuffix = "Approved example from this document for reference. Keep the same author's voice while preserving the current passage meaning.\n\n" +
+            'Source:\n' + examples[0].source.slice(0, 500) + '\nApproved rewrite:\n' +
+            examples[0].versions[examples[0].versionIndex].text.slice(0, 600);
+        }
+      }
+      form.append('sections_json', JSON.stringify(doc.sections.map(section => ({
+        title: section.title,
+        heading: Boolean(section.heading),
+        source: section.source,
+        feedback: section.feedback || '',
+        blocks: section.blocks.map(block => ({
+          docx_index: Number.isInteger(block.docxIndex) ? block.docxIndex : null,
+          text: block.text
+        }))
+      }))));
+      form.append('use_examples', String(byId('use-examples').checked));
+      if (state.billing?.enabled && state.rewriteModel) form.append('model', state.rewriteModel);
+      if (promptSuffix) form.append('prompt_suffix', promptSuffix);
+      const response = await fetch('/document-rewrites', { method: 'POST', body: form });
+      const result = await response.json();
+      if (!response.ok || !result.job_id) throw new Error(result.detail || 'The background rewrite could not start.');
+      doc.fullRewriteJobId = result.job_id;
+      doc.fullRewrite = { status: result.status, total_parts: doc.sections.length, completed_parts: 0, parts: [] };
+      await saveDocument(doc);
+      render();
+      pollFullDocumentRewrite(doc);
+    } catch (error) {
+      doc.fullRewrite = { status: 'failed', error: error.message || 'The background rewrite could not start.' };
+      await saveDocument(doc);
+      render();
+      notify('The background rewrite could not start. Your document is unchanged.');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function pauseFullDocumentRewrite() {
+    const doc = state.document;
+    if (!doc?.fullRewriteJobId) return;
+    try {
+      const response = await fetch('/document-rewrites/' + encodeURIComponent(doc.fullRewriteJobId) + '/pause', { method: 'POST' });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'The rewrite could not be paused.');
+      doc.fullRewrite = { ...(doc.fullRewrite || {}), status: result.status === 'running' ? 'pausing' : result.status };
+      await saveDocument(doc);
+      render();
+      pollFullDocumentRewrite(doc);
+    } catch (error) { notify(error.message || 'The rewrite could not be paused.'); }
+  }
+
+  async function resumeFullDocumentRewrite(doc = state.document) {
+    if (!doc?.fullRewriteJobId) return;
+    try {
+      const response = await fetch('/document-rewrites/' + encodeURIComponent(doc.fullRewriteJobId) + '/resume', { method: 'POST' });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'The rewrite could not resume.');
+      doc.fullRewrite = { ...(doc.fullRewrite || {}), status: result.status, error: null };
+      await saveDocument(doc);
+      if (state.document === doc) render();
+      pollFullDocumentRewrite(doc);
+    } catch (error) { notify(error.message || 'The rewrite could not resume.'); }
+  }
+
+  async function deleteFullDocumentRewrite(doc = state.document) {
+    if (!doc?.fullRewriteJobId || !window.confirm('Remove this saved rewrite and its uploaded source from WordPiLot storage?')) return;
+    try {
+      const response = await fetch('/document-rewrites/' + encodeURIComponent(doc.fullRewriteJobId), { method: 'DELETE' });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'The saved rewrite could not be removed.');
+      doc.fullRewriteJobId = null;
+      doc.fullRewrite = null;
+      await saveDocument(doc);
+      if (state.document === doc) render();
+      notify('Saved rewrite and source removed from WordPiLot storage.');
+    } catch (error) { notify(error.message || 'The saved rewrite could not be removed.'); }
+  }
+
   function render() {
     const doc = state.document;
     const section = currentSection();
-    if (!doc || !section) return;
+    const hasDocument = Boolean(doc && doc.sections && doc.sections.length && section);
+    document.body.classList.toggle('is-landing', !hasDocument);
+    byId('view-label').textContent = hasDocument ? 'Review' : 'Workspace';
+    byId('storage-title').textContent = hasDocument ? 'Document saved' : 'Workspace ready';
+    byId('empty-workspace').hidden = hasDocument;
+    byId('document-heading').hidden = !hasDocument;
+    byId('review-area').hidden = !hasDocument;
+    byId('copy-document-button').hidden = !hasDocument;
+    byId('upload-button').hidden = !hasDocument;
+    if (!hasDocument) {
+      byId('outline-name').textContent = 'No document yet';
+      byId('outline-count').textContent = '0 of 0';
+      byId('outline-count').setAttribute('aria-label', 'No document loaded');
+      byId('outline-progress').hidden = true;
+      byId('progress-track').hidden = true;
+      byId('progress-fill').style.width = '0%';
+      byId('outline-list').replaceChildren();
+      byId('outline-empty').hidden = false;
+      return;
+    }
     renderGenerationMeter(section);
     renderOutline(doc);
+    renderFullRewrite(doc);
     byId('document-title').textContent = doc.title;
     const meta = byId('metadata');
     meta.replaceChildren();
     const totalWords = doc.sections.reduce((sum, item) => sum + words(item.source), 0);
-    const labels = [doc.sample ? 'Sample document' : doc.format.toUpperCase() + ' document',
-      doc.sections.length + (doc.sections.length === 1 ? ' section' : ' sections'),
+    const labels = [doc.sample ? 'Sample document' : doc.createdFromScratch ? 'New draft' : doc.format.toUpperCase() + ' document',
+      doc.sections.length + (doc.sections.length === 1 ? ' part' : ' parts'),
       totalWords.toLocaleString() + ' words'];
     labels.forEach((text, index) => {
       const chip = document.createElement('span');
@@ -935,15 +1485,17 @@
       chip.textContent = text;
       meta.append(chip);
     });
-    byId('section-kicker').textContent = 'Section ' + number(state.selected + 1) + ' of ' + number(doc.sections.length);
+    const unlocked = previousApproved(state.selected, doc);
+    byId('section-kicker').textContent = 'Part ' + (state.selected + 1) + ' of ' + doc.sections.length;
     byId('section-title').textContent = section.title;
+    byId('section-lock-note').hidden = unlocked;
     const pill = byId('section-status');
-    pill.className = 'status-pill' + (['review', 'error'].includes(section.status) ? ' review' : '');
+    pill.className = 'status-pill' + (!unlocked || ['review', 'error'].includes(section.status) ? ' review' : '');
     pill.replaceChildren();
     const dot = document.createElement('span');
     dot.className = 'status-dot';
     const keptOriginal = section.status === 'approved' && section.versions[section.versionIndex]?.kind === 'original';
-    pill.append(dot, document.createTextNode(keptOriginal ? 'Original kept' : statusLabel(section.status)));
+    pill.append(dot, document.createTextNode(!unlocked ? 'Locked' : keptOriginal ? 'Original kept' : statusLabel(section.status)));
     byId('source-text').textContent = section.source;
     byId('source-count').textContent = words(section.source) + ' words';
 
@@ -965,7 +1517,7 @@
     byId('output-editor').hidden = !hasOutput || generating;
     byId('review-controls').hidden = !hasOutput || generating;
     byId('copy-output-button').disabled = !hasOutput || generating;
-    byId('select-passage-button').disabled = generating || section.status === 'approved' || !previousApproved(state.selected, doc);
+    byId('select-passage-button').disabled = generating || section.status === 'approved' || !unlocked;
     byId('output-count').textContent = hasOutput && !generating ? words(version.text) + ' words' : '';
     const empty = byId('empty-output');
     const art = empty.querySelector('.empty-art');
@@ -974,18 +1526,17 @@
     const rewriteButton = byId('rewrite-button');
     const skipButton = byId('skip-button');
     art.innerHTML = generating ? '<span class="spinner"></span>' : '<svg viewBox="0 0 88 88"><rect x="19" y="13" width="43" height="57" rx="7" fill="#fff" stroke="#9cbdb3" stroke-width="1.6"/><path d="M28 29h24M28 37h20M28 45h14M28 53h17" stroke="#afc9c0" stroke-width="2.2" stroke-linecap="round"/><path d="m65 36 3.2 9.2L78 49l-9.8 3.7L65 62l-3.3-9.3L52 49l9.7-3.8z" fill="#237567" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>';
-    const unlocked = previousApproved(state.selected, doc);
     heading.textContent = generating ? (section.pendingFeedback || section.pendingPassage ? 'Rewriting selected passage' : 'Rewriting this section') :
-      !unlocked ? 'Waiting for earlier approval' : section.error ? 'Rewrite interrupted' : 'Ready to rewrite';
+      !unlocked ? 'Waiting for earlier parts' : section.error ? 'Rewrite interrupted' : 'Ready to rewrite';
     description.textContent = generating ? 'Your draft will appear here when it is ready.' :
-      !unlocked ? 'Approve the earlier sections to continue in order.' :
-      section.error ? section.error : 'Generate a draft for this section, then review and edit it here.';
+      !unlocked ? 'Finish the earlier parts before working on this one.' :
+      section.error ? section.error : 'Rewrite this part, then review the result.';
     rewriteButton.hidden = generating;
     rewriteButton.disabled = !unlocked;
     skipButton.hidden = generating;
     skipButton.disabled = !unlocked;
-    setRewriteActionLabel(rewriteButton, section.error ? 'Retry rewrite' : 'Rewrite section', 'spark');
-    setRewriteActionLabel(byId('rewrite-passage-button'), 'Rewrite passage', 'spark');
+    setRewriteActionLabel(rewriteButton, section.error ? 'Retry rewrite' : 'Rewrite part', 'spark');
+    setRewriteActionLabel(byId('rewrite-passage-button'), 'Rewrite selected text', 'spark');
     setRewriteActionLabel(byId('repair-feedback-button'), 'Rewrite selection', 'spark');
 
     if (hasOutput && !generating) {
@@ -1177,7 +1728,7 @@
     if (next >= 0) selectSection(next);
     else {
       render();
-      notify(approvedCount(doc) === doc.sections.length ? 'All sections approved. Your document is ready to export.' : 'Section approved.');
+      notify(approvedCount(doc) === doc.sections.length ? 'All parts approved. Your document is ready to export.' : 'Part approved.');
     }
   }
 
@@ -1484,10 +2035,12 @@
   }
 
   function openDialog(title) {
-    byId('dialog').classList.remove('settings-dialog');
+    const dialog = byId('dialog');
+    dialog.classList.remove('settings-dialog', 'wallet-dialog', 'account-dialog');
     byId('dialog-title').textContent = title;
     byId('dialog-content').replaceChildren();
-    byId('dialog').showModal();
+    byId('dialog-content').className = '';
+    if (!dialog.open) dialog.showModal();
     return byId('dialog-content');
   }
 
@@ -1674,6 +2227,459 @@
     updateList();
   }
 
+  let landingRefreshId = 0;
+
+  function dashboardEmpty(container, message, actionLabel, action) {
+    const empty = document.createElement('div');
+    empty.className = 'dashboard-empty';
+    const text = document.createElement('p');
+    text.textContent = message;
+    empty.append(text);
+    if (actionLabel && action) {
+      const button = document.createElement('button');
+      button.className = 'text-action dashboard-empty-action';
+      button.type = 'button';
+      button.textContent = actionLabel;
+      button.addEventListener('click', action);
+      empty.append(button);
+    }
+    container.replaceChildren(empty);
+  }
+
+  function updatedLabel(timestamp) {
+    const date = new Date(timestamp || Date.now());
+    if (Number.isNaN(date.getTime())) return 'Saved';
+    const now = new Date();
+    if (date.toDateString() === now.toDateString()) return 'Today';
+    const yesterday = new Date(now);
+    yesterday.setDate(yesterday.getDate() - 1);
+    if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
+    return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(date);
+  }
+
+  function openSavedDocument(doc) {
+    saveDocument(state.document);
+    state.document = doc;
+    state.selected = Math.min(doc.selected || 0, doc.sections.length - 1);
+    showReviewWorkspace();
+    saveDocument(doc);
+    resumeJobs(doc);
+  }
+
+  function renderRecentDocuments(container, documents) {
+    container.replaceChildren();
+    if (!documents.length) {
+      dashboardEmpty(container, 'Your recent documents will show up here.', 'Create a document', showCreateDocument);
+      return;
+    }
+    documents.slice(0, 5).forEach(doc => {
+      const row = document.createElement('button');
+      row.className = 'dashboard-document-row';
+      row.type = 'button';
+      row.setAttribute('aria-label', 'Open ' + doc.title);
+      const fileIcon = document.createElement('span');
+      fileIcon.className = 'dashboard-file-icon';
+      fileIcon.innerHTML = icon('file');
+      const copy = document.createElement('span');
+      copy.className = 'dashboard-document-copy';
+      const title = document.createElement('strong');
+      title.textContent = doc.title;
+      const detail = document.createElement('small');
+      const parts = doc.sections?.length || 0;
+      detail.textContent = parts + (parts === 1 ? ' part' : ' parts') + ' · ' + updatedLabel(doc.updatedAt);
+      copy.append(title, detail);
+      const arrow = document.createElement('span');
+      arrow.className = 'dashboard-row-arrow';
+      arrow.innerHTML = icon('chevron');
+      row.append(fileIcon, copy, arrow);
+      row.addEventListener('click', () => openSavedDocument(doc));
+      container.append(row);
+    });
+  }
+
+  function renderLandingProjects(container, jobs) {
+    container.replaceChildren();
+    const active = jobs.filter(job => ['queued', 'running', 'paused', 'failed'].includes(job.status)).slice(0, 4);
+    if (!active.length) {
+      dashboardEmpty(container, 'No rewrites in progress. Start one from a document when you’re ready.');
+      return;
+    }
+    const statusLabels = { queued: 'Queued', running: 'Rewriting', paused: 'Paused', failed: 'Needs attention' };
+    active.forEach(job => {
+      const item = document.createElement('article');
+      item.className = 'dashboard-project-item';
+      const head = document.createElement('div');
+      head.className = 'dashboard-project-head';
+      const name = document.createElement('strong');
+      name.textContent = job.filename || 'Document rewrite';
+      const status = document.createElement('span');
+      status.className = 'project-status status-' + job.status;
+      status.textContent = statusLabels[job.status] || job.status;
+      head.append(name, status);
+      const detail = document.createElement('small');
+      const completed = Number(job.completed_parts || 0);
+      const total = Number(job.total_parts || 0);
+      detail.textContent = completed + ' of ' + total + (total === 1 ? ' part' : ' parts');
+      const progress = document.createElement('div');
+      progress.className = 'project-progress';
+      progress.setAttribute('role', 'progressbar');
+      progress.setAttribute('aria-label', 'Rewrite progress for ' + (job.filename || 'document'));
+      progress.setAttribute('aria-valuemin', '0');
+      progress.setAttribute('aria-valuemax', String(Math.max(1, total)));
+      progress.setAttribute('aria-valuenow', String(Math.min(completed, total)));
+      const fill = document.createElement('span');
+      fill.style.width = (total ? Math.min(100, Math.round(completed / total * 100)) : 0) + '%';
+      progress.append(fill);
+      const controls = document.createElement('div');
+      controls.className = 'dashboard-project-actions';
+      if (['paused', 'failed'].includes(job.status)) {
+        const resume = document.createElement('button');
+        resume.className = 'button secondary compact';
+        resume.type = 'button';
+        resume.textContent = job.status === 'failed' ? 'Retry' : 'Resume';
+        resume.addEventListener('click', () => dashboardProjectAction(job, 'resume'));
+        controls.append(resume);
+      } else {
+        const pause = document.createElement('button');
+        pause.className = 'button secondary compact';
+        pause.type = 'button';
+        pause.textContent = 'Pause';
+        pause.addEventListener('click', () => dashboardProjectAction(job, 'pause'));
+        controls.append(pause);
+      }
+      item.append(head, detail, progress, controls);
+      container.append(item);
+    });
+  }
+
+  async function dashboardProjectAction(job, action) {
+    try {
+      const response = await fetch('/document-rewrites/' + encodeURIComponent(job.job_id) + '/' + action, { method: 'POST' });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'The rewrite could not be updated.');
+      notify(action === 'resume' ? 'Rewrite resumed from saved progress.' : 'The rewrite will pause after its current part.');
+      await refreshLandingDashboard();
+    } catch (error) {
+      notify(error.message || 'The rewrite could not be updated.');
+    }
+  }
+
+  async function refreshLandingDashboard() {
+    const requestId = ++landingRefreshId;
+    const recent = byId('landing-recent-list');
+    const projects = byId('landing-project-list');
+    if (!recent || !projects || state.document || state.page !== 'review') return;
+    let documents = [];
+    try {
+      documents = await databaseRequest('readonly', store => store.getAll());
+      documents.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    } catch (_) {}
+    let remoteJobs = [];
+    try {
+      const response = await fetch('/document-rewrites', { cache: 'no-store' });
+      if (response.ok) remoteJobs = (await response.json()).jobs || [];
+    } catch (_) {}
+    if (requestId !== landingRefreshId || state.document || state.page !== 'review') return;
+    const remoteIds = new Set(remoteJobs.map(job => job.job_id));
+    const localJobs = documents
+      .filter(doc => doc.fullRewriteJobId && doc.fullRewrite && !remoteIds.has(doc.fullRewriteJobId))
+      .map(doc => ({
+        job_id: doc.fullRewriteJobId,
+        filename: doc.fileName || doc.title,
+        status: doc.fullRewrite.status || 'paused',
+        completed_parts: doc.fullRewrite.completed_parts || 0,
+        total_parts: doc.fullRewrite.total_parts || doc.sections?.length || 0
+      }));
+    renderRecentDocuments(recent, documents);
+    renderLandingProjects(projects, [...remoteJobs, ...localJobs]);
+  }
+
+  function authorChatStorageKey() {
+    const account = state.billing?.account || {};
+    const identity = account.account_id || account.email || 'this-browser';
+    return 'wordpilots-author-chat-v1:' + String(identity).toLowerCase();
+  }
+
+  function authorRuntimeHint() {
+    const runtime = state.billing?.author_voice_generation;
+    if (!runtime) return '';
+    return ' Model ' + runtime.model + ' · key from ' + runtime.key_source + ' · PI wallet ' +
+      (runtime.wallet_billing_enabled ? 'active.' : 'not active in this environment.');
+  }
+
+  function loadAuthorChatHistory() {
+    const key = authorChatStorageKey();
+    if (state.chatStorageKey === key) return;
+    state.chatStorageKey = key;
+    state.chatError = '';
+    try {
+      const saved = JSON.parse(localStorage.getItem(key) || '[]');
+      state.chatMessages = Array.isArray(saved)
+        ? saved.filter(item => item && ['user', 'assistant'].includes(item.role) && typeof item.content === 'string').slice(-60)
+        : [];
+      if (state.chatMessages.at(-1)?.role === 'user') {
+        state.chatError = 'The previous reply did not finish. You can retry the last message.';
+      }
+    } catch (_) {
+      state.chatMessages = [];
+    }
+  }
+
+  function saveAuthorChatHistory() {
+    try {
+      localStorage.setItem(state.chatStorageKey || authorChatStorageKey(), JSON.stringify(state.chatMessages.slice(-60)));
+    } catch (_) {}
+  }
+
+  function authorChatUsageText(usageInfo) {
+    if (!usageInfo || !usageInfo.calls) return '';
+    const used = Number(usageInfo.pi_used || 0).toFixed(3) + ' PI used';
+    const money = 'about ' + ngn(usageInfo.charge_ngn);
+    const balance = usageInfo.enabled && usageInfo.wallet_balance_units !== undefined
+      ? ' · ' + piFromUnits(usageInfo.wallet_balance_units) + ' left'
+      : '';
+    return (usageInfo.cost_estimated ? 'Estimated ' : '') + used + ' · ' + money + balance;
+  }
+
+  function renderAuthorChat(log, starters, composer, input, sendButton, status, compareToggle) {
+    log.replaceChildren();
+    starters.hidden = state.chatMessages.length > 0;
+    state.chatMessages.forEach(message => {
+      const bubble = document.createElement('article');
+      bubble.className = 'author-chat-message ' + (message.role === 'user' ? 'from-user' : 'from-assistant');
+      const label = document.createElement('strong');
+      label.textContent = message.role === 'user' ? 'You' : 'HumanAI';
+      bubble.append(label);
+      if (message.comparison_draft) {
+        bubble.classList.add('has-comparison');
+        const sharedDraft = document.createElement('section');
+        sharedDraft.className = 'author-chat-comparison-source';
+        const sourceHeading = document.createElement('strong');
+        sourceHeading.textContent = 'Shared Gemini draft';
+        const sourceText = document.createElement('p');
+        sourceText.textContent = message.comparison_draft || '';
+        sharedDraft.append(sourceHeading, sourceText);
+        const comparison = document.createElement('div');
+        comparison.className = 'author-chat-comparison';
+        [
+          ['HumanAI', message.content],
+          ['Rewrite section', message.comparison_reply]
+        ].forEach(([title, content]) => {
+          const card = document.createElement('section');
+          card.className = 'author-chat-comparison-card';
+          const heading = document.createElement('strong');
+          heading.textContent = title;
+          const body = document.createElement('p');
+          body.textContent = content;
+          card.append(heading, body);
+          comparison.append(card);
+        });
+        bubble.append(sharedDraft, comparison);
+      } else {
+        const body = document.createElement('p');
+        body.textContent = message.content;
+        bubble.append(body);
+      }
+      const usageText = authorChatUsageText(message.usage);
+      if (usageText) {
+        const detail = document.createElement('small');
+        detail.className = 'author-chat-usage';
+        detail.textContent = usageText;
+        bubble.append(detail);
+      }
+      if (message.voice_warning) {
+        const warning = document.createElement('small');
+        warning.className = 'author-chat-voice-warning';
+        warning.textContent = message.voice_warning;
+        bubble.append(warning);
+      }
+      if (message.comparison_warning) {
+        const warning = document.createElement('small');
+        warning.className = 'author-chat-voice-warning';
+        warning.textContent = message.comparison_warning;
+        bubble.append(warning);
+      }
+      log.append(bubble);
+    });
+    if (state.chatLoading) {
+      const pending = document.createElement('div');
+      pending.className = 'author-chat-thinking';
+      pending.textContent = state.chatComparePending
+        ? 'HumanAI is drafting one answer and comparing both rewrite paths…'
+        : 'HumanAI is drafting an answer and rewriting it in the author voice…';
+      pending.setAttribute('role', 'status');
+      log.append(pending);
+    }
+    log.scrollTop = log.scrollHeight;
+    input.disabled = state.chatLoading;
+    compareToggle.disabled = state.chatLoading;
+    sendButton.disabled = state.chatLoading || !input.value.trim();
+    composer.setAttribute('aria-busy', String(state.chatLoading));
+    status.replaceChildren();
+    if (state.chatError) {
+      const error = document.createElement('p');
+      error.className = 'author-chat-error';
+      error.textContent = state.chatError;
+      status.append(error);
+      if (state.chatMessages.at(-1)?.role === 'user') {
+        const retry = document.createElement('button');
+        retry.className = 'text-action';
+        retry.type = 'button';
+        retry.textContent = 'Retry last message';
+        retry.addEventListener('click', () => sendAuthorChat({ retry: true, log, starters, composer, input, sendButton, status, compareToggle }));
+        status.append(retry);
+      }
+    }
+  }
+
+  async function sendAuthorChat({ retry = false, log, starters, composer, input, sendButton, status, compareToggle }) {
+    if (state.chatLoading) return;
+    const generation = state.chatGeneration;
+    const text = retry ? state.chatMessages.at(-1)?.content : input.value.trim();
+    if (!text) return;
+    const compareDocumentRewrite = retry
+      ? Boolean(state.chatMessages.at(-1)?.compare_document_rewrite)
+      : Boolean(compareToggle.checked);
+    if (!retry) {
+      state.chatMessages.push({
+        role: 'user', content: text, compare_document_rewrite: compareDocumentRewrite, createdAt: Date.now()
+      });
+      state.chatMessages = state.chatMessages.slice(-60);
+      input.value = '';
+      saveAuthorChatHistory();
+    }
+    state.chatError = '';
+    state.chatLoading = true;
+    state.chatComparePending = compareDocumentRewrite;
+    renderAuthorChat(log, starters, composer, input, sendButton, status, compareToggle);
+    const messages = state.chatMessages.slice(-16).map(({ role, content }) => ({ role, content }));
+    try {
+      const response = await fetch('/author/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages, compare_document_rewrite: compareDocumentRewrite })
+      });
+      const result = await response.json().catch(() => ({}));
+      if (generation !== state.chatGeneration) return;
+      if (!response.ok) throw new Error(result.detail || 'The reply could not be generated. Please try again.');
+      state.chatMessages.push({
+        role: 'assistant',
+        content: result.reply,
+        usage: result.usage,
+        voice_warning: result.voice_warning || '',
+        comparison_draft: result.comparison_draft || '',
+        comparison_reply: result.comparison_reply || '',
+        comparison_warning: result.comparison_warning || '',
+        compare_document_rewrite: compareDocumentRewrite,
+        createdAt: Date.now()
+      });
+      state.chatMessages = state.chatMessages.slice(-60);
+      saveAuthorChatHistory();
+      if (state.billing?.enabled) await refreshWallet();
+    } catch (error) {
+      if (generation === state.chatGeneration) {
+        state.chatError = error.message || 'The reply could not be generated. Please try again.';
+      }
+    } finally {
+      if (generation === state.chatGeneration) {
+        state.chatLoading = false;
+        state.chatComparePending = false;
+        renderAuthorChat(log, starters, composer, input, sendButton, status, compareToggle);
+        input.focus();
+      }
+    }
+  }
+
+  function showAuthorChat() {
+    loadAuthorChatHistory();
+    const content = showPage('chat', 'HumanAI', 'Ask, brainstorm, or refine an idea in the saved author voice.');
+    const shell = document.createElement('section');
+    shell.className = 'author-chat-shell';
+    const head = document.createElement('div');
+    head.className = 'author-chat-heading';
+    const description = document.createElement('p');
+    description.textContent = 'HumanAI drafts an answer, then rewrites it in the saved author voice. Comparison runs the same draft through Rewrite section too.';
+    const runtime = document.createElement('small');
+    runtime.className = 'author-chat-runtime';
+    runtime.textContent = state.billing?.author_voice_generation?.available
+      ? authorRuntimeHint().trim()
+      : 'Generation key not configured. Check the key source shown here and update Settings or the service configuration.' + authorRuntimeHint();
+    const clear = document.createElement('button');
+    clear.className = 'button secondary compact';
+    clear.type = 'button';
+    clear.textContent = 'New chat';
+    head.append(description, runtime, clear);
+    const log = document.createElement('div');
+    log.className = 'author-chat-log';
+    log.setAttribute('role', 'log');
+    log.setAttribute('aria-live', 'polite');
+    const starters = document.createElement('div');
+    starters.className = 'author-chat-starters';
+    const starterTitle = document.createElement('strong');
+    starterTitle.textContent = 'Try asking';
+    starters.append(starterTitle);
+    ['Help me develop this idea into a document outline.', 'Explain this topic in a clear, conversational way.', 'Review this paragraph and suggest what could be stronger.'].forEach(text => {
+      const button = document.createElement('button');
+      button.className = 'author-chat-starter';
+      button.type = 'button';
+      button.textContent = text;
+      button.addEventListener('click', () => {
+        input.value = text;
+        sendButton.disabled = false;
+        input.focus();
+      });
+      starters.append(button);
+    });
+    const status = document.createElement('div');
+    status.className = 'author-chat-status';
+    const composer = document.createElement('form');
+    composer.className = 'author-chat-composer';
+    const input = document.createElement('textarea');
+    input.rows = 3;
+    input.maxLength = 8000;
+    input.placeholder = 'Write a message…';
+    input.setAttribute('aria-label', 'Message HumanAI');
+    const compareOption = document.createElement('label');
+    compareOption.className = 'author-chat-compare-option';
+    const compareToggle = document.createElement('input');
+    compareToggle.type = 'checkbox';
+    compareToggle.setAttribute('aria-label', 'Compare with Rewrite section');
+    const compareCopy = document.createElement('span');
+    const compareTitle = document.createElement('strong');
+    compareTitle.textContent = 'Compare with Rewrite section';
+    const compareNote = document.createElement('small');
+    compareNote.textContent = 'Uses one shared draft and an extra Rewrite section pass.';
+    compareCopy.append(compareTitle, compareNote);
+    compareOption.append(compareToggle, compareCopy);
+    const sendButton = document.createElement('button');
+    sendButton.className = 'button primary';
+    sendButton.type = 'submit';
+    sendButton.textContent = 'Send';
+    composer.append(compareOption, input, sendButton);
+    composer.addEventListener('submit', event => {
+      event.preventDefault();
+      sendAuthorChat({ log, starters, composer, input, sendButton, status, compareToggle });
+    });
+    input.addEventListener('input', () => { sendButton.disabled = state.chatLoading || !input.value.trim(); });
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        composer.requestSubmit();
+      }
+    });
+    clear.addEventListener('click', () => {
+      if (state.chatMessages.length && !window.confirm('Start a new chat? This clears the saved conversation for this account in this browser.')) return;
+      state.chatMessages = [];
+      state.chatError = '';
+      saveAuthorChatHistory();
+      renderAuthorChat(log, starters, composer, input, sendButton, status, compareToggle);
+      input.focus();
+    });
+    shell.append(head, log, starters, status, composer);
+    content.append(shell);
+    renderAuthorChat(log, starters, composer, input, sendButton, status, compareToggle);
+  }
+
   function showPage(page, title, intro = '') {
     state.page = page;
     byId('review-page').hidden = page !== 'review';
@@ -1687,6 +2693,7 @@
     [
       ['review-button', 'review'],
       ['documents-button', 'documents'],
+      ['chat-button', 'chat'],
       ['guide-button', 'guide'],
       ['settings-button', 'settings']
     ].forEach(([id, key]) => {
@@ -1702,21 +2709,45 @@
   function showReviewWorkspace() {
     showPage('review', 'Review');
     render();
+    if (!state.document) refreshLandingDashboard();
   }
 
   async function showDocuments() {
-    const content = showPage('documents', 'Documents', 'Open a saved document and continue where you left off.');
+    const content = showPage('documents', 'Documents', 'Open a document you have already started.');
     let documents = state.document ? [state.document] : [];
     try {
       documents = await databaseRequest('readonly', store => store.getAll());
       documents.sort((a, b) => b.updatedAt - a.updatedAt);
     } catch (_) {}
     if (state.page !== 'documents') return;
-    if (!documents.length) {
+    let remoteJobs = [];
+    try {
+      const response = await fetch('/document-rewrites', { cache: 'no-store' });
+      if (response.ok) remoteJobs = (await response.json()).jobs || [];
+    } catch (_) {}
+    if (state.page !== 'documents') return;
+    const localJobIds = new Set(documents.map(doc => doc.fullRewriteJobId).filter(Boolean));
+    const remoteOnly = remoteJobs.filter(job => !localJobIds.has(job.job_id));
+    if (!documents.length && !remoteOnly.length) {
+      const empty = document.createElement('div');
+      empty.className = 'documents-empty';
       const p = document.createElement('p');
-      p.className = 'page-empty-note';
-      p.textContent = 'No documents are saved in this browser yet.';
-      content.append(p);
+      p.textContent = 'No documents yet. Upload one to begin, or open a sample to explore the review flow.';
+      const actions = document.createElement('div');
+      actions.className = 'welcome-actions';
+      const upload = document.createElement('button');
+      upload.className = 'button primary';
+      upload.type = 'button';
+      upload.innerHTML = icon('upload') + 'Upload a document';
+      upload.addEventListener('click', () => byId('file-input').click());
+      const sample = document.createElement('button');
+      sample.className = 'button secondary';
+      sample.type = 'button';
+      sample.textContent = 'Try a sample';
+      sample.addEventListener('click', openSampleDocument);
+      actions.append(upload, sample);
+      empty.append(p, actions);
+      content.append(empty);
     }
     documents.forEach(doc => {
       const button = document.createElement('button');
@@ -1724,31 +2755,111 @@
       const label = document.createElement('span');
       label.textContent = doc.title;
       const detail = document.createElement('small');
-      detail.textContent = approvedCount(doc) + ' of ' + doc.sections.length + ' sections approved';
+      detail.textContent = doc.fullRewrite
+        ? count(doc.fullRewrite.completed_parts || 0) + ' of ' + count(doc.fullRewrite.total_parts || doc.sections.length) + ' background parts · ' + (doc.fullRewrite.status || 'saved')
+        : approvedCount(doc) + ' of ' + doc.sections.length + ' parts approved';
       label.append(detail);
       button.append(label);
-      button.addEventListener('click', async () => {
-        await saveDocument(state.document);
-        state.document = doc;
-        state.selected = Math.min(doc.selected || 0, doc.sections.length - 1);
-        showReviewWorkspace();
-        saveDocument(doc);
-        resumeJobs(doc);
-      });
+      button.addEventListener('click', () => openSavedDocument(doc));
       content.append(button);
+    });
+    if (remoteOnly.length) {
+      const heading = document.createElement('h2');
+      heading.className = 'documents-jobs-heading';
+      heading.textContent = 'Background rewrites';
+      content.append(heading);
+    }
+    remoteOnly.forEach(job => {
+      const card = document.createElement('article');
+      card.className = 'remote-rewrite-card';
+      const title = document.createElement('strong');
+      title.textContent = job.filename;
+      const detail = document.createElement('small');
+      const statusLabels = { queued: 'Queued', running: 'Rewriting', paused: 'Paused', failed: 'Stopped safely', completed: 'Complete' };
+      detail.textContent = count(job.completed_parts) + ' of ' + count(job.total_parts) + ' parts · ' + (statusLabels[job.status] || job.status);
+      card.append(title, detail);
+      const actions = document.createElement('div');
+      actions.className = 'remote-rewrite-actions';
+      if (['paused', 'failed'].includes(job.status)) {
+        const resume = document.createElement('button');
+        resume.className = 'button secondary compact';
+        resume.textContent = job.status === 'failed' ? 'Retry from saved progress' : 'Resume';
+        resume.addEventListener('click', () => remoteDocumentJobAction(job, 'resume'));
+        actions.append(resume);
+      } else if (['queued', 'running'].includes(job.status)) {
+        const pause = document.createElement('button');
+        pause.className = 'button secondary compact';
+        pause.textContent = 'Pause';
+        pause.addEventListener('click', () => remoteDocumentJobAction(job, 'pause'));
+        actions.append(pause);
+      }
+      const remoteDoc = { fullRewriteJobId: job.job_id, fileName: job.filename, format: job.file_format };
+      if (job.status === 'completed') {
+        const exportButton = document.createElement('button');
+        exportButton.className = 'button primary compact';
+        exportButton.textContent = 'Download';
+        exportButton.addEventListener('click', () => downloadDocumentRewrite(remoteDoc, false));
+        actions.append(exportButton);
+      } else if (job.partial_export_ready) {
+        const exportButton = document.createElement('button');
+        exportButton.className = 'button secondary compact';
+        exportButton.textContent = 'Export saved work';
+        exportButton.addEventListener('click', () => downloadDocumentRewrite(remoteDoc, true));
+        actions.append(exportButton);
+      }
+      if (!['queued', 'running'].includes(job.status)) {
+        const remove = document.createElement('button');
+        remove.className = 'button secondary compact';
+        remove.textContent = 'Remove';
+        remove.addEventListener('click', () => deleteRemoteDocumentJob(job));
+        actions.append(remove);
+      }
+      card.append(actions);
+      if (job.error) {
+        const error = document.createElement('small');
+        error.className = 'remote-rewrite-error';
+        error.textContent = job.error;
+        card.append(error);
+      }
+      content.append(card);
     });
   }
 
+  async function remoteDocumentJobAction(job, action) {
+    try {
+      const response = await fetch('/document-rewrites/' + encodeURIComponent(job.job_id) + '/' + action, { method: 'POST' });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'The document job could not be updated.');
+      notify(action === 'resume' ? 'Rewrite resumed from saved progress.' : 'The rewrite will pause after its current part.');
+      await showDocuments();
+    } catch (error) {
+      notify(error.message || 'The document job could not be updated.');
+    }
+  }
+
+  async function deleteRemoteDocumentJob(job) {
+    if (!window.confirm('Remove this saved rewrite and its uploaded source from WordPiLot storage?')) return;
+    try {
+      const response = await fetch('/document-rewrites/' + encodeURIComponent(job.job_id), { method: 'DELETE' });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'The saved rewrite could not be removed.');
+      notify('Saved rewrite and source removed from WordPiLot storage.');
+      await showDocuments();
+    } catch (error) {
+      notify(error.message || 'The saved rewrite could not be removed.');
+    }
+  }
+
   function showGuide() {
-    const content = showPage('guide', 'Workflow guide', 'A simple path from upload to an approved document.');
+    const content = showPage('guide', 'How it works', 'Review a document in a few clear steps.');
     const list = document.createElement('ol');
     list.className = 'guide-steps';
     [
-      'Upload a Word, PDF, or text document. The workspace groups its text by headings and paragraphs.',
-      'Rewrite a section or selected passage when you are ready. Approved examples and saved feedback are optional and can be enabled before a rewrite.',
-      'Compare the source with the editable rewrite. Add notes, request another version, or approve the section.',
-      'Approval unlocks the next section. Your progress and feedback are saved in this browser.',
-      'Export once every section is approved. Simple Word files can retain their document structure. PDF and complex Word files export as text.'
+      'Upload a Word, PDF, or text document. WordPiLot identifies sections and breaks long sections into smaller parts.',
+      'Choose a background whole-document rewrite, or use the review workspace one part at a time.',
+      'Background rewrites save each completed part. Pause, resume, or retry from the last saved part.',
+      'If a part fails, export the saved work. Any unfinished sections keep their original wording.',
+      'Open Documents to find saved background jobs from your WordPiLot account.'
     ].forEach(text => {
       const item = document.createElement('li');
       item.textContent = text;
@@ -1757,225 +2868,317 @@
     content.append(list);
   }
 
-  async function showWallet() {
+  async function showAccount(mode = 'login') {
+    return showWallet('account', mode);
+  }
+
+  async function showWallet(view = 'wallet', accountMode = 'login') {
+    const accountOnly = view === 'account';
     await refreshWallet();
-    const content = openDialog('WordPI wallet');
+    const content = openDialog(accountOnly ? 'WordPiLot account' : 'WordPiLot wallet');
+    byId('dialog').classList.add(accountOnly ? 'account-dialog' : 'wallet-dialog');
+    content.className = accountOnly ? 'account-layout' : 'wallet-layout';
     const status = state.billing || { enabled: false };
     const intro = document.createElement('p');
     intro.className = 'wallet-intro';
-    intro.textContent = status.enabled
-      ? (status.database_shared
-          ? (status.account?.authenticated
-              ? 'Your PI balance is linked to your WordPI account and follows your account when you sign in again. Each rewrite shows its words, PI used, and Naira value.'
-              : 'Your current PI balance is saved in this browser. Create a WordPI account to link it to a stable account ID and keep access when you sign in again.')
-          : 'This app instance uses its own wallet database. Sign-in can identify your account here, while the wallet stays separate until this and the other WordPI environment use the same database.')
-      : 'Wallet top-ups are not available yet. You can still track estimated PI and Naira usage after rewrites. No balance is deducted.';
-    content.append(intro);
-    if (status.enabled && !status.database_shared) {
-      const storageNote = document.createElement('p');
-      storageNote.className = 'wallet-account-required';
-      storageNote.textContent = 'To share your WordPI ID and balance between local and deployed WordPI, configure WORDPI_DATABASE_URL with the same Supabase Postgres database in both environments.';
-      content.append(storageNote);
+    if (accountOnly) {
+      intro.textContent = status.enabled && status.accounts_enabled
+        ? (status.account?.authenticated
+            ? 'Your account is signed in and linked to its WordPiLot wallet.'
+            : status.account?.pending_confirmation
+              ? 'Confirm your email to finish setting up your account.'
+              : 'Create an account to link this browser wallet, or sign in to your WordPiLot account.')
+        : 'Account sign-in is not configured for this WordPiLot service.';
+    } else {
+      intro.textContent = !state.billing && state.walletError
+        ? 'WordPiLot could not load the wallet right now. Try again to check your current balance.'
+        : status.enabled
+          ? (status.database_shared
+              ? (status.account?.authenticated
+                  ? 'Your PI balance is linked to your WordPiLot account. Each rewrite shows its words, PI used, and Naira value.'
+                  : 'Your current PI balance is saved in this browser. Account sign-in is available in the sidebar.')
+              : 'This app instance uses its own wallet database. Sign-in is available in the sidebar, while the wallet stays separate until the environments use the same database.')
+          : 'Wallet top-ups are not available yet. You can still track estimated PI and Naira usage after rewrites. No balance is deducted.';
     }
-    if (!status.enabled) {
-      const rateNote = document.createElement('p');
-      rateNote.className = 'wallet-rate-note';
-      rateNote.textContent = 'Current WordPI value · 1 PI ≈ ' + ngn(status.ngn_per_pi) + '. Rewrite usage is an estimate until wallet top-ups are available.';
-      content.append(rateNote);
+    content.append(intro);
+    if (accountOnly && state.accountNotice) {
+      const notice = document.createElement('p');
+      notice.className = 'wallet-flow-notice';
+      notice.setAttribute('role', 'status');
+      notice.textContent = state.accountNotice;
+      content.append(notice);
+      state.accountNotice = '';
+    }
+    if (state.walletError) {
+      const warning = document.createElement('p');
+      warning.className = 'wallet-flow-warning';
+      warning.setAttribute('role', 'status');
+      warning.textContent = state.billing
+        ? (accountOnly
+            ? 'The latest account check did not finish. The account status may be out of date.'
+            : 'The latest wallet check did not finish. The balance below may be out of date.')
+        : 'The wallet service did not respond. Your account details and balance have not been changed.';
+      content.append(warning);
+    }
+    if (!state.billing && state.walletError) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'button primary wallet-submit';
+      retry.textContent = 'Try again';
+      retry.addEventListener('click', () => accountOnly ? showAccount() : showWallet());
+      content.append(retry);
       return;
     }
-
-    const balanceUnits = status.wallet?.balance_units ?? Math.round(Number(status.wallet?.balance_pi || 0) * 1000);
-    const balance = document.createElement('div');
-    balance.className = 'wallet-balance-card';
-    balance.innerHTML = '<span>Available balance</span><strong></strong><small></small>';
-    balance.querySelector('strong').textContent = piTokens(balanceUnits);
-    const walletReserved = Number(status.wallet?.reserved_units || 0);
-    balance.querySelector('small').textContent = 'Available value · ' + ngn(status.wallet?.balance_ngn) +
-      (walletReserved ? ' · ' + piTokens(walletReserved) + ' temporarily reserved, not yet burned' : '');
-    content.append(balance);
-
-    const rate = document.createElement('p');
-    rate.className = 'wallet-rate-note';
-    rate.textContent = 'Calculation · PI used × ' + ngn(status.ngn_per_pi) + ' per PI = Naira value.';
-    content.append(rate);
-
-    if (!status.accounts_enabled) {
+    if (accountOnly && (!status.enabled || !status.accounts_enabled)) {
       const setup = document.createElement('p');
       setup.className = 'wallet-account-required';
-      setup.textContent = 'Account sign-in is not configured. Add SUPABASE_URL and either SUPABASE_ANON_KEY or SUPABASE_PUBLISHABLE_KEY to the server .env file, then restart WordPI.';
+      setup.textContent = 'Account sign-in is not configured. Add SUPABASE_URL and either SUPABASE_ANON_KEY or SUPABASE_PUBLISHABLE_KEY to the server .env file, then restart WordPiLot.';
       content.append(setup);
       return;
     }
+    if (!accountOnly && status.enabled && !status.database_shared) {
+      const storageNote = document.createElement('p');
+      storageNote.className = 'wallet-account-required';
+      storageNote.textContent = 'To share your WordPiLot ID and balance between local and deployed WordPiLot, configure WORDPI_DATABASE_URL with the same Supabase Postgres database in both environments.';
+      content.append(storageNote);
+    }
+    if (!accountOnly && !status.enabled) {
+      const rateNote = document.createElement('p');
+      rateNote.className = 'wallet-rate-note';
+      rateNote.textContent = 'Current WordPiLot value · 1 PI ≈ ' + ngn(status.ngn_per_pi) + '. Rewrite usage is an estimate until wallet top-ups are available.';
+      content.append(rateNote);
+      return;
+    }
+    if (!accountOnly) {
+      const balanceUnits = status.wallet?.balance_units ?? Math.round(Number(status.wallet?.balance_pi || 0) * 1000);
+      const balance = document.createElement('div');
+      balance.className = 'wallet-balance-card';
+      balance.innerHTML = '<div class="wallet-balance-label"><span>Available balance</span><span>1 PI = 1,000 plan units</span></div><strong></strong><div class="wallet-balance-meta"><span>Estimated value</span><strong></strong></div><small></small>';
+      balance.querySelector('strong').textContent = piFromUnits(balanceUnits);
+      balance.querySelector('.wallet-balance-meta strong').textContent = ngn(status.wallet?.balance_ngn);
+      const walletReserved = Number(status.wallet?.reserved_units || 0);
+      balance.querySelector('small').textContent = walletReserved
+        ? piFromUnits(walletReserved) + ' temporarily reserved during an active rewrite. Final usage is calculated after it finishes.'
+        : 'No funds are reserved for an active rewrite.';
+      content.append(balance);
 
-    const accountCard = document.createElement('section');
-    accountCard.className = 'wallet-account-card';
-    const accountHeader = document.createElement('div');
-    accountHeader.className = 'wallet-account-header';
-    const accountTitle = document.createElement('div');
-    const accountHeading = document.createElement('h3');
-    accountHeading.textContent = status.account?.authenticated
-      ? 'WordPI account'
-      : status.account?.pending_confirmation ? 'Confirm your email' : 'Keep your wallet with your account';
-    const accountSubtitle = document.createElement('p');
-    accountSubtitle.textContent = status.account?.authenticated
-      ? (status.account?.daily_refill?.enabled
-          ? 'This account refills to ' + piTokens(status.account.daily_refill.tokens) + ' (' + ngn(status.account.daily_refill.amount_ngn) + ') once every 24 hours.'
-          : 'Your wallet balance is linked to this account.')
-      : status.account?.pending_confirmation
-        ? 'Your wallet is linked. Confirm the email Supabase sent, then sign in here.'
-        : 'Creating an account links the balance already shown above. You will need your email and password to sign in elsewhere.';
-    accountTitle.append(accountHeading, accountSubtitle);
-    accountHeader.append(accountTitle);
-    accountCard.append(accountHeader);
-    if (status.account?.authenticated && status.account?.daily_refill?.enabled) {
-      const refillTime = document.createElement('small');
-      refillTime.className = 'wallet-preview';
-      refillTime.textContent = 'Next refill · ' + new Date(status.account.daily_refill.next_refill_at * 1000).toLocaleString();
-      accountCard.append(refillTime);
+      const rate = document.createElement('p');
+      rate.className = 'wallet-rate-note';
+      rate.textContent = 'Calculation · PI used × ' + ngn(status.ngn_per_pi) + ' per PI = Naira value.';
+      content.append(rate);
+      if (!status.accounts_enabled) {
+        const setup = document.createElement('p');
+        setup.className = 'wallet-account-required';
+        setup.textContent = 'Account sign-in is not configured. Add SUPABASE_URL and either SUPABASE_ANON_KEY or SUPABASE_PUBLISHABLE_KEY to the server .env file, then restart WordPiLot.';
+        content.append(setup);
+        return;
+      }
     }
 
-    if (status.account?.authenticated) {
-      const identity = document.createElement('div');
-      identity.className = 'wallet-account-identity';
-      const emailRow = document.createElement('div');
-      emailRow.innerHTML = '<span>Email</span><strong></strong>';
-      emailRow.querySelector('strong').textContent = status.account.email || '';
-      const idRow = document.createElement('div');
-      idRow.innerHTML = '<span>WordPI ID</span><strong></strong>';
-      idRow.querySelector('strong').textContent = status.account.account_id || '';
-      identity.append(emailRow, idRow);
-      const logout = document.createElement('button');
-      logout.type = 'button';
-      logout.className = 'button secondary wallet-account-logout';
-      logout.textContent = 'Sign out';
-      logout.addEventListener('click', async () => {
-        logout.disabled = true;
-        try {
-          const response = await fetch('/account/logout', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
-          });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.detail || 'Could not sign out.');
-          byId('dialog').close();
-          await showWallet();
-        } catch (failure) {
-          notify(failure.message || 'Could not sign out.');
-          logout.disabled = false;
-        }
-      });
-      accountCard.append(identity, logout);
-    } else {
-      const accountBody = document.createElement('div');
-      accountBody.className = 'wallet-account-body';
-      const modeSwitch = document.createElement('div');
-      modeSwitch.className = 'wallet-account-modes';
-      const accountError = document.createElement('small');
-      accountError.className = 'wallet-error';
-      accountError.setAttribute('role', 'alert');
-      const renderAccountForm = mode => {
-        accountBody.replaceChildren();
-        accountError.textContent = '';
-        modeSwitch.replaceChildren();
-        [['register', 'Create account'], ['login', 'Sign in']].forEach(([value, label]) => {
-          const modeButton = document.createElement('button');
-          modeButton.type = 'button';
-          modeButton.className = 'wallet-account-mode' + (mode === value ? ' is-active' : '');
-          modeButton.textContent = label;
-          modeButton.setAttribute('aria-pressed', String(mode === value));
-          modeButton.addEventListener('click', () => renderAccountForm(value));
-          modeSwitch.append(modeButton);
-        });
-        const accountForm = document.createElement('form');
-        accountForm.className = 'wallet-account-form';
-        const emailField = document.createElement('label');
-        emailField.className = 'wallet-field';
-        emailField.append(document.createTextNode('Email'));
-        const accountEmail = document.createElement('input');
-        accountEmail.type = 'email';
-        accountEmail.required = true;
-        accountEmail.maxLength = 254;
-        accountEmail.autocomplete = 'email';
-        accountEmail.placeholder = 'you@example.com';
-        accountEmail.className = 'settings-control';
-        emailField.append(accountEmail);
-        const passwordField = document.createElement('label');
-        passwordField.className = 'wallet-field';
-        passwordField.append(document.createTextNode('Password'));
-        const password = document.createElement('input');
-        password.type = 'password';
-        password.required = true;
-        password.maxLength = 1024;
-        password.minLength = mode === 'register' ? 12 : 1;
-        password.autocomplete = mode === 'register' ? 'new-password' : 'current-password';
-        password.className = 'settings-control';
-        passwordField.append(password);
-        accountForm.append(emailField, passwordField);
-        if (mode === 'register') {
-          const confirmField = document.createElement('label');
-          confirmField.className = 'wallet-field';
-          confirmField.append(document.createTextNode('Confirm password'));
-          const confirm = document.createElement('input');
-          confirm.type = 'password';
-          confirm.required = true;
-          confirm.minLength = 12;
-          confirm.maxLength = 1024;
-          confirm.autocomplete = 'new-password';
-          confirm.className = 'settings-control';
-          confirmField.append(confirm);
-          accountForm.append(confirmField);
-          password.addEventListener('input', () => {
-            confirm.setCustomValidity(confirm.value && confirm.value !== password.value ? 'Passwords do not match.' : '');
-          });
-          confirm.addEventListener('input', () => {
-            confirm.setCustomValidity(confirm.value !== password.value ? 'Passwords do not match.' : '');
-          });
-        }
-        const submitAccount = document.createElement('button');
-        submitAccount.type = 'submit';
-        submitAccount.className = 'button primary wallet-account-submit';
-        submitAccount.textContent = mode === 'register' ? 'Create account and link wallet' : 'Sign in';
-        accountForm.append(accountError, submitAccount);
-        accountForm.addEventListener('submit', async event => {
-          event.preventDefault();
-          accountError.textContent = '';
-          submitAccount.disabled = true;
-          submitAccount.textContent = mode === 'register' ? 'Creating account…' : 'Signing in…';
+    if (accountOnly) {
+      const accountCard = document.createElement('section');
+      accountCard.className = 'wallet-account-card';
+      const accountHeader = document.createElement('div');
+      accountHeader.className = 'wallet-account-header';
+      const accountTitle = document.createElement('div');
+      const accountHeading = document.createElement('h3');
+      accountHeading.textContent = status.account?.authenticated
+        ? 'Your WordPiLot account'
+        : status.account?.pending_confirmation ? 'Confirm your email' : 'Keep your wallet with your account';
+      const accountSubtitle = document.createElement('p');
+      accountSubtitle.textContent = status.account?.authenticated
+        ? (status.account?.daily_refill?.enabled
+            ? 'This account refills to ' + piFromUnits(status.account.daily_refill.tokens) + ' (' + ngn(status.account.daily_refill.amount_ngn) + ') once every 24 hours.'
+            : 'Your wallet balance is linked to this account.')
+        : status.account?.pending_confirmation
+          ? 'Confirm the email sent to ' + (status.account.email || 'your inbox') + ', then sign in here to finish.'
+          : 'Create an account to keep this browser wallet available when you sign in again.';
+      accountTitle.append(accountHeading, accountSubtitle);
+      accountHeader.append(accountTitle);
+      accountCard.append(accountHeader);
+      if (!status.account?.authenticated && !status.account?.pending_confirmation) {
+        const linkNote = document.createElement('p');
+        linkNote.className = 'wallet-link-note';
+        linkNote.textContent = 'If this browser and the account you sign in to already have different balances, WordPiLot stops the switch so neither balance is mixed.';
+        accountCard.append(linkNote);
+      }
+      if (status.account?.authenticated && status.account?.daily_refill?.enabled) {
+        const refillTime = document.createElement('small');
+        refillTime.className = 'wallet-preview';
+        refillTime.textContent = 'Next refill · ' + new Date(status.account.daily_refill.next_refill_at * 1000).toLocaleString();
+        accountCard.append(refillTime);
+      }
+
+      if (status.account?.authenticated) {
+        const identity = document.createElement('div');
+        identity.className = 'wallet-account-identity';
+        const emailRow = document.createElement('div');
+        emailRow.innerHTML = '<span>Email</span><strong></strong>';
+        emailRow.querySelector('strong').textContent = status.account.email || '';
+        const idRow = document.createElement('div');
+        idRow.innerHTML = '<span>WordPiLot ID</span><strong></strong>';
+        idRow.querySelector('strong').textContent = status.account.account_id || '';
+        identity.append(emailRow, idRow);
+        const logoutError = document.createElement('small');
+        logoutError.className = 'wallet-error';
+        logoutError.setAttribute('role', 'alert');
+        const logout = document.createElement('button');
+        logout.type = 'button';
+        logout.className = 'button secondary wallet-account-logout';
+        logout.textContent = 'Sign out';
+        logout.addEventListener('click', async () => {
+          logout.disabled = true;
           try {
-            const response = await fetch('/account/' + mode, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ email: accountEmail.value.trim(), password: password.value })
+            const response = await fetch('/account/logout', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
             });
             const result = await response.json();
-            if (!response.ok) throw new Error(result.detail || 'Account request failed.');
-            byId('dialog').close();
-            await showWallet();
+            if (!response.ok) throw new Error(result.detail || 'Could not sign out.');
+            state.accountNotice = 'Signed out of your WordPiLot account.';
+            await showAccount();
           } catch (failure) {
-            accountError.textContent = failure.message || 'Account request failed.';
-            submitAccount.disabled = false;
-            submitAccount.textContent = mode === 'register' ? 'Create account and link wallet' : 'Sign in';
+            logoutError.textContent = failure.message || 'Could not sign out.';
+            logout.disabled = false;
           }
         });
-        accountBody.append(accountForm);
-      };
-      if (status.account?.pending_confirmation) {
-        const pending = document.createElement('p');
-        pending.className = 'wallet-account-required';
-        pending.textContent = 'Check ' + (status.account.email || 'your email') + ' for the confirmation message from Supabase. Your current wallet remains linked while you confirm.';
-        accountCard.append(pending);
+        accountCard.append(identity, logoutError, logout);
+      } else {
+        const accountBody = document.createElement('div');
+        accountBody.className = 'wallet-account-body';
+        const modeSwitch = document.createElement('div');
+        modeSwitch.className = 'wallet-account-modes';
+        modeSwitch.setAttribute('role', 'group');
+        modeSwitch.setAttribute('aria-label', 'Choose an account action');
+        const accountError = document.createElement('small');
+        accountError.className = 'wallet-error';
+        accountError.setAttribute('role', 'alert');
+        accountError.setAttribute('aria-live', 'polite');
+        let rememberedEmail = status.account?.email || '';
+        const renderAccountForm = mode => {
+          accountBody.replaceChildren();
+          accountError.textContent = '';
+          modeSwitch.replaceChildren();
+          [['register', 'Create account'], ['login', 'Sign in']].forEach(([value, label]) => {
+            const modeButton = document.createElement('button');
+            modeButton.type = 'button';
+            modeButton.className = 'wallet-account-mode' + (mode === value ? ' is-active' : '');
+            modeButton.textContent = label;
+            modeButton.setAttribute('aria-pressed', String(mode === value));
+            modeButton.addEventListener('click', () => renderAccountForm(value));
+            modeSwitch.append(modeButton);
+          });
+          const accountForm = document.createElement('form');
+          accountForm.className = 'wallet-account-form';
+          const emailField = document.createElement('label');
+          emailField.className = 'wallet-field';
+          emailField.append(document.createTextNode('Email'));
+          const accountEmail = document.createElement('input');
+          accountEmail.type = 'email';
+          accountEmail.required = true;
+          accountEmail.maxLength = 254;
+          accountEmail.autocomplete = 'email';
+          accountEmail.placeholder = 'you@example.com';
+          accountEmail.className = 'settings-control';
+          accountEmail.value = rememberedEmail;
+          accountEmail.addEventListener('input', () => { rememberedEmail = accountEmail.value; });
+          emailField.append(accountEmail);
+          const passwordField = document.createElement('label');
+          passwordField.className = 'wallet-field';
+          passwordField.append(document.createTextNode('Password'));
+          const password = document.createElement('input');
+          password.type = 'password';
+          password.required = true;
+          password.maxLength = 1024;
+          password.minLength = mode === 'register' ? 12 : 1;
+          password.autocomplete = mode === 'register' ? 'new-password' : 'current-password';
+          password.className = 'settings-control';
+          passwordField.append(password);
+          accountForm.append(emailField, passwordField);
+          if (mode === 'register') {
+            const passwordNote = document.createElement('small');
+            passwordNote.className = 'wallet-password-note';
+            passwordNote.textContent = 'Use at least 12 characters for your password.';
+            accountForm.append(passwordNote);
+            const confirmField = document.createElement('label');
+            confirmField.className = 'wallet-field';
+            confirmField.append(document.createTextNode('Confirm password'));
+            const confirm = document.createElement('input');
+            confirm.type = 'password';
+            confirm.required = true;
+            confirm.minLength = 12;
+            confirm.maxLength = 1024;
+            confirm.autocomplete = 'new-password';
+            confirm.className = 'settings-control';
+            confirmField.append(confirm);
+            accountForm.append(confirmField);
+            password.addEventListener('input', () => {
+              confirm.setCustomValidity(confirm.value && confirm.value !== password.value ? 'Passwords do not match.' : '');
+            });
+            confirm.addEventListener('input', () => {
+              confirm.setCustomValidity(confirm.value !== password.value ? 'Passwords do not match.' : '');
+            });
+          }
+          const submitAccount = document.createElement('button');
+          submitAccount.type = 'submit';
+          submitAccount.className = 'button primary wallet-account-submit';
+          submitAccount.textContent = mode === 'register' ? 'Create account and link wallet' : 'Sign in to your wallet';
+          accountForm.append(accountError, submitAccount);
+          accountForm.addEventListener('submit', async event => {
+            event.preventDefault();
+            accountError.textContent = '';
+            submitAccount.disabled = true;
+            submitAccount.textContent = mode === 'register' ? 'Creating account…' : 'Signing in…';
+            modeSwitch.querySelectorAll('button').forEach(button => { button.disabled = true; });
+            try {
+              const response = await fetch('/account/' + mode, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email: accountEmail.value.trim(), password: password.value })
+              });
+              const result = await response.json();
+              if (!response.ok) throw new Error(result.detail || 'Account request failed.');
+              state.accountNotice = result.account?.pending_confirmation
+                ? 'Check your inbox for the confirmation link. Your current wallet stays linked while you confirm.'
+                : result.message || 'Your WordPiLot account is up to date.';
+              await showAccount();
+            } catch (failure) {
+              accountError.textContent = failure.message || 'Account request failed.';
+              submitAccount.disabled = false;
+              submitAccount.textContent = mode === 'register' ? 'Create account and link wallet' : 'Sign in to your wallet';
+              modeSwitch.querySelectorAll('button').forEach(button => { button.disabled = false; });
+            }
+          });
+          accountBody.append(accountForm);
+        if (content.contains(accountForm)) accountEmail.focus({ preventScroll: true });
+        };
+        if (status.account?.pending_confirmation) {
+          const pending = document.createElement('p');
+          pending.className = 'wallet-account-required';
+          pending.textContent = 'Check ' + (status.account.email || 'your inbox') + ' for a confirmation link. Your current wallet stays linked while you confirm.';
+          accountCard.append(pending);
+        }
+        accountCard.append(modeSwitch, accountBody);
+        renderAccountForm(status.account?.pending_confirmation ? 'login' : accountMode);
       }
-      accountCard.append(modeSwitch, accountBody);
-      renderAccountForm(status.account?.pending_confirmation ? 'login' : 'register');
+      content.append(accountCard);
+      const initialFocus = content.querySelector('input[type="email"]') || byId('close-dialog');
+      initialFocus?.focus({ preventScroll: true });
+      return;
     }
-    content.append(accountCard);
 
     if (!status.account?.authenticated) {
-      const topupHint = document.createElement('p');
-      topupHint.className = 'wallet-account-required';
-      topupHint.textContent = status.account?.pending_confirmation
-        ? 'Confirm your email and sign in before adding PI. Your current browser balance is still available for rewrites.'
-        : 'Create an account or sign in before adding PI. Rewrites can still use a balance already in this browser.';
+      const topupHint = document.createElement('div');
+      topupHint.className = 'wallet-signin-prompt';
+      const hintText = document.createElement('p');
+      hintText.textContent = status.account?.pending_confirmation
+        ? 'Confirm your email, then use the Account area in the sidebar before adding PI.'
+        : 'Sign in from the Account area in the sidebar before adding PI. Your current browser balance can still be used for rewrites.';
+      const accountLink = document.createElement('button');
+      accountLink.type = 'button';
+      accountLink.className = 'button secondary compact';
+      accountLink.textContent = 'Open account';
+      accountLink.addEventListener('click', showAccount);
+      topupHint.append(hintText, accountLink);
       content.append(topupHint);
       return;
     }
@@ -2063,7 +3266,7 @@
         const creditsUnits = status.ngn_per_pi > 0
           ? Math.floor(Math.max(0, amountNgn / status.ngn_per_pi) * 1000)
           : 0;
-        preview.textContent = 'Estimated credit · ' + piTokens(creditsUnits) + ' · ' + ngn(amountNgn);
+        preview.textContent = 'Estimated credit · ' + piFromUnits(creditsUnits) + ' · ' + ngn(amountNgn);
       };
       amount.addEventListener('input', updatePreview);
       updatePreview();
@@ -2100,10 +3303,10 @@
         const row = document.createElement('div');
         row.className = 'wallet-history-row';
         const kind = document.createElement('span');
-        kind.textContent = item.kind === 'usage' ? 'Rewrite usage' : item.kind === 'topup' ? 'Wallet top-up' : item.kind === 'grant' ? 'WordPI credit' : item.kind === 'refill' ? 'Daily refill' : item.kind === 'test_refill' ? 'Test refill' : 'Balance adjustment';
+        kind.textContent = item.kind === 'usage' ? 'Rewrite usage' : item.kind === 'topup' ? 'Wallet top-up' : item.kind === 'grant' ? 'WordPiLot credit' : item.kind === 'refill' ? 'Daily refill' : item.kind === 'test_refill' ? 'Test refill' : 'Balance adjustment';
         const units = document.createElement('strong');
         const sign = item.delta_pi >= 0 ? '+' : '−';
-        units.textContent = sign + piTokens(Math.abs(item.delta_units ?? Math.round(Number(item.delta_pi || 0) * 1000))) + ' · ' + sign + ngn(Math.abs(item.delta_ngn));
+        units.textContent = sign + piFromUnits(Math.abs(item.delta_units ?? Math.round(Number(item.delta_pi || 0) * 1000))) + ' · ' + sign + ngn(Math.abs(item.delta_ngn));
         row.append(kind, units);
         list.append(row);
       });
@@ -2112,12 +3315,124 @@
   }
 
   async function showSettings() {
-    const content = showPage('settings', 'API settings', 'Manage the provider keys and models used on this computer.');
+    const content = showPage('settings', 'Settings', 'Manage the AI service and keys used on this computer.');
     content.classList.add('settings-layout');
     const note = document.createElement('p');
     note.className = 'settings-intro';
-    note.textContent = 'Keys are saved on this computer and never shown again after saving. Leave a key blank to keep the saved value.';
+    note.textContent = state.billing?.enabled
+      ? 'Manage this browser’s saved workspace data and sign-in. WordPiLot manages the writing provider for wallet-based use.'
+      : 'Keys are saved on this computer and never shown again after saving. Leave a key blank to keep the saved value.';
     content.append(note);
+
+    const storageCard = document.createElement('section');
+    storageCard.className = 'settings-storage-card';
+    const storageHeading = document.createElement('div');
+    storageHeading.className = 'settings-storage-heading';
+    const storageTitle = document.createElement('h2');
+    storageTitle.textContent = 'Privacy and storage';
+    const storageDescription = document.createElement('p');
+    storageDescription.textContent = 'Clear documents and HumanAI history saved in this browser, remove WordPiLot sign-in cookies, and remove provider keys saved locally when this app manages them. Your account, PI balance, payment history, server-managed keys, and background rewrite jobs stay in place. Keys from .env or the service environment are kept.';
+    storageHeading.append(storageTitle, storageDescription);
+    const storageActions = document.createElement('div');
+    storageActions.className = 'settings-storage-actions';
+    const clearData = document.createElement('button');
+    clearData.type = 'button';
+    clearData.className = 'button secondary danger-action';
+    clearData.textContent = 'Clear data on this device';
+    storageActions.append(clearData);
+    const clearStatus = document.createElement('small');
+    clearStatus.className = 'settings-clear-status';
+    clearStatus.setAttribute('role', 'status');
+    const confirmPanel = document.createElement('div');
+    confirmPanel.className = 'settings-clear-confirm';
+    confirmPanel.hidden = true;
+    const confirmCopy = document.createElement('p');
+    confirmCopy.textContent = 'This signs you out and removes saved documents, chat history, and locally saved API keys from this device. WordPiLot will keep the cookies if it cannot verify that an anonymous wallet is empty or if it has a balance or pending payment.';
+    const confirmActions = document.createElement('div');
+    confirmActions.className = 'settings-clear-actions';
+    const cancelClear = document.createElement('button');
+    cancelClear.type = 'button';
+    cancelClear.className = 'button secondary compact';
+    cancelClear.textContent = 'Cancel';
+    const confirmClear = document.createElement('button');
+    confirmClear.type = 'button';
+    confirmClear.className = 'button danger-action compact';
+    confirmClear.textContent = 'Clear and sign out';
+    confirmActions.append(cancelClear, confirmClear);
+    confirmPanel.append(confirmCopy, confirmActions);
+    storageCard.append(storageHeading, storageActions, confirmPanel, clearStatus);
+    content.append(storageCard);
+
+    clearData.addEventListener('click', () => {
+      clearStatus.textContent = '';
+      confirmPanel.hidden = false;
+      confirmClear.focus();
+    });
+    cancelClear.addEventListener('click', () => {
+      confirmPanel.hidden = true;
+      clearData.focus();
+    });
+    confirmClear.addEventListener('click', async () => {
+      confirmClear.disabled = true;
+      cancelClear.disabled = true;
+      clearStatus.textContent = 'Checking the wallet and clearing saved data…';
+      let serverResult = null;
+      let serverError = '';
+      try {
+        const response = await fetch('/privacy/clear-browser-data', { method: 'POST' });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          const error = new Error(result.detail || 'Browser data could not be cleared.');
+          error.status = response.status;
+          throw error;
+        }
+        serverResult = result;
+      } catch (error) {
+        if (error.status === 409 || error.status === 503) {
+          clearStatus.textContent = error.message;
+          confirmClear.disabled = false;
+          cancelClear.disabled = false;
+          return;
+        }
+        serverError = error.message || 'WordPiLot could not confirm sign-out or key clearing.';
+      }
+
+      clearTimeout(saveTimer);
+      if (state.document?.id) state.clearedDocumentIds.add(state.document.id);
+      state.document = null;
+      state.selected = 0;
+      state.chatGeneration += 1;
+      state.chatLoading = false;
+      state.chatMessages = [];
+      state.chatStorageKey = '';
+      state.chatError = '';
+      const storageIssues = await clearWorkspaceStorage();
+
+      if (serverResult?.signed_out && state.billing) {
+        state.billing.account = { authenticated: false, email: null, account_id: null };
+        state.billing.wallet = { balance_pi: 0, balance_units: 0, reserved_units: 0, total_units: 0, balance_ngn: 0 };
+        showWalletBalance(state.billing.wallet);
+        updateSidebarAccount(state.billing);
+      }
+      showReviewWorkspace();
+
+      const warnings = [...storageIssues];
+      if (serverError) warnings.push(serverError);
+      if (serverResult?.warning) warnings.push(serverResult.warning);
+      if (serverResult && !serverResult.session_revoked) warnings.push('The browser cookies were cleared, but the server could not revoke the old session token.');
+      if (warnings.length) notify('Device data cleared with a warning: ' + warnings.join(' · ').slice(0, 240));
+      else notify('Device documents and chats were cleared, and this browser was signed out.');
+      confirmPanel.hidden = true;
+      clearStatus.textContent = warnings.length ? warnings.join(' · ') : 'Device data cleared.';
+    });
+
+    if (state.billing?.enabled) {
+      const providerNote = document.createElement('p');
+      providerNote.className = 'settings-service-note';
+      providerNote.textContent = 'Provider credentials for wallet rewrites are stored in the WordPiLot service environment and cannot be cleared from this browser.';
+      content.append(providerNote);
+      return;
+    }
     const field = (labelText, type = 'text') => {
       const wrap = document.createElement('label');
       wrap.className = 'settings-field';
@@ -2161,7 +3476,7 @@
     providerLabel.append(document.createTextNode('Active provider'));
     const provider = document.createElement('select');
     provider.className = 'settings-control';
-    [['freemodel', 'FreeModel · Gemini + Luna'], ['gemini', 'Gemini API'], ['groq', 'Groq API']].forEach(([value, label]) => {
+    [['freemodel', 'FreeModel · Gemini 3.8'], ['gemini', 'Gemini API'], ['groq', 'Groq API']].forEach(([value, label]) => {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = label;
@@ -2290,7 +3605,7 @@
             : model.id;
           control.select.append(option);
         });
-        if (selected && !models.some(model => model.id === selected)) {
+        if (selected && !models.some(model => model.id === selected) && providerName !== 'freemodel') {
           const currentOption = document.createElement('option');
           currentOption.value = selected;
           currentOption.textContent = selected + ' · current selection';
@@ -2302,10 +3617,10 @@
           emptyOption.textContent = 'No models available';
           control.select.append(emptyOption);
         }
-        if (selected) control.select.value = selected;
+        if (models.some(model => model.id === selected)) control.select.value = selected;
         else if (models.length) control.select.value = models[0].id;
         control.status.textContent = models.length
-          ? models.length + ' models available · key ' + (result.key_source || 'source unknown')
+          ? models.length + (models.length === 1 ? ' model available · key ' : ' models available · key ') + (result.key_source || 'source unknown')
           : (result.message || 'No models were returned.');
       } catch (error) {
         control.status.textContent = error.message;
@@ -2351,7 +3666,7 @@
     const freemodelHeading = document.createElement('h3');
     freemodelHeading.textContent = 'FreeModel';
     const freemodelDescription = document.createElement('p');
-    freemodelDescription.textContent = 'Choose any chat model available to your FreeModel key.';
+    freemodelDescription.textContent = 'WordPiLot uses Gemini 3.8 Flash for FreeModel rewrites.';
     freemodelCard.append(freemodelHeading, freemodelDescription);
     content.insertBefore(freemodelCard, freemodelModel.wrap);
     freemodelCard.append(freemodelModel.wrap, freemodelKey.parentElement, clearFreeModelLabel, reasoningLabel, pricingNote);
@@ -2512,6 +3827,7 @@
   }
 
   function resumeJobs(doc) {
+    if (doc.fullRewriteJobId) pollFullDocumentRewrite(doc);
     doc.sections.forEach(section => {
       if (section.pendingApproval) syncFeedbackApproval(doc, section);
       if (section.status !== 'generating') return;
@@ -2560,7 +3876,7 @@
   byId('select-passage-button').addEventListener('click', showPassagePicker);
   byId('copy-passage-button').addEventListener('click', () => {
     const passage = activePassage(currentSection());
-    if (passage) copyText(passage.text, 'Selected passage');
+    if (passage) copyText(passage.text, 'Selected text');
   });
   byId('clear-passage-button').addEventListener('click', () => {
     state.passage = null;
@@ -2625,6 +3941,12 @@
     render();
   });
   byId('export-button').addEventListener('click', exportDocument);
+  byId('full-rewrite-start').addEventListener('click', startFullDocumentRewrite);
+  byId('full-rewrite-pause').addEventListener('click', pauseFullDocumentRewrite);
+  byId('full-rewrite-resume').addEventListener('click', () => resumeFullDocumentRewrite());
+  byId('full-rewrite-export-partial').addEventListener('click', () => downloadDocumentRewrite(state.document, true));
+  byId('full-rewrite-export').addEventListener('click', () => downloadDocumentRewrite(state.document, false));
+  byId('full-rewrite-delete').addEventListener('click', () => deleteFullDocumentRewrite());
   byId('preview-button').addEventListener('click', () => {
     state.previewMode = currentSection() && currentSection().versions.length ? 'compare' : 'original';
     byId('preview-dialog').showModal();
@@ -2640,9 +3962,18 @@
   });
   byId('review-button').addEventListener('click', showReviewWorkspace);
   byId('documents-button').addEventListener('click', showDocuments);
+  byId('chat-button').addEventListener('click', showAuthorChat);
   byId('guide-button').addEventListener('click', showGuide);
   byId('settings-button').addEventListener('click', showSettings);
   byId('wallet-button').addEventListener('click', showWallet);
+  byId('account-button').addEventListener('click', showAccount);
+  byId('create-document-action').addEventListener('click', showCreateDocument);
+  byId('create-document-button').addEventListener('click', showCreateDocument);
+  byId('rewrite-document-action').addEventListener('click', () => byId('file-input').click());
+  byId('humanai-action').addEventListener('click', showAuthorChat);
+  byId('sample-document-button').addEventListener('click', openSampleDocument);
+  byId('view-all-documents').addEventListener('click', showDocuments);
+  byId('view-projects').addEventListener('click', showDocuments);
   byId('close-dialog').addEventListener('click', () => byId('dialog').close());
 
   window.addEventListener('dragenter', event => {
@@ -2670,56 +4001,11 @@
 
   async function initialize() {
     byId('usage-button').addEventListener('click', refreshUsage);
-    document.querySelectorAll('.rewrite-model-trigger').forEach(trigger => {
+    document.querySelectorAll('.rewrite-action-trigger').forEach(trigger => {
       trigger.addEventListener('click', () => {
         const wrapper = trigger.closest('.rewrite-action-menu');
-        const menu = wrapper?.querySelector('.rewrite-model-menu');
-        if (!state.billing?.enabled || !menu?.children.length) {
-          runRewriteAction(wrapper?.dataset.rewriteAction);
-          return;
-        }
-        if (!menu.hidden) {
-          closeRewriteModelMenu();
-          return;
-        }
-        closeRewriteModelMenu();
-        activeModelMenuTrigger = trigger;
-        menu.hidden = false;
-        trigger.setAttribute('aria-expanded', 'true');
-        menu.querySelector('[aria-checked="true"]')?.focus();
+        runRewriteAction(wrapper?.dataset.rewriteAction);
       });
-    });
-    document.querySelectorAll('.rewrite-model-menu').forEach(menu => {
-      menu.addEventListener('click', event => {
-        const option = event.target.closest('.rewrite-model-option');
-        if (!option) return;
-        const action = menu.closest('.rewrite-action-menu')?.dataset.rewriteAction;
-        selectRewriteModel(option.dataset.modelId);
-        runRewriteAction(action);
-      });
-      menu.addEventListener('keydown', event => {
-        const options = Array.from(menu.querySelectorAll('.rewrite-model-option'));
-        const currentIndex = options.indexOf(document.activeElement);
-        if (!options.length) return;
-        let nextIndex = currentIndex;
-        if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1 + options.length) % options.length;
-        else if (event.key === 'ArrowUp') nextIndex = (currentIndex - 1 + options.length) % options.length;
-        else if (event.key === 'Home') nextIndex = 0;
-        else if (event.key === 'End') nextIndex = options.length - 1;
-        else if (event.key === 'Escape') {
-          event.preventDefault();
-          closeRewriteModelMenu(true);
-          return;
-        } else return;
-        event.preventDefault();
-        options[nextIndex]?.focus();
-      });
-    });
-    document.addEventListener('click', event => {
-      if (!event.target.closest('.rewrite-action-menu')) closeRewriteModelMenu();
-    });
-    document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && document.querySelector('.rewrite-model-menu:not([hidden])')) closeRewriteModelMenu(true);
     });
     window.setInterval(() => {
       if (!document.hidden && state.billing?.enabled) refreshWallet();
@@ -2732,7 +4018,7 @@
     const paymentResult = new URLSearchParams(window.location.search).get('payment');
     if (paymentResult) {
       history.replaceState(null, '', window.location.pathname + window.location.hash);
-      notify(paymentResult === 'success' ? 'Payment confirmed. Your WordPI wallet is ready.' : 'Payment was not confirmed. No wallet credit was added.');
+      notify(paymentResult === 'success' ? 'Payment confirmed. Your WordPiLot wallet is ready.' : 'Payment was not confirmed. No wallet credit was added.');
     }
     await openDatabase();
     let id;
@@ -2741,11 +4027,13 @@
     if (id) {
       try { doc = await databaseRequest('readonly', store => store.get(id)); } catch (_) {}
     }
-    state.document = doc && doc.sections && doc.sections.length ? doc : sampleDocument();
-    state.selected = Math.min(state.document.selected || 0, state.document.sections.length - 1);
+    state.document = doc && doc.sections && doc.sections.length ? doc : null;
+    state.selected = state.document ? Math.min(state.document.selected || 0, state.document.sections.length - 1) : 0;
     render();
-    await saveDocument(state.document);
-    resumeJobs(state.document);
+    if (state.document) {
+      await saveDocument(state.document);
+      resumeJobs(state.document);
+    } else refreshLandingDashboard();
   }
 
   initialize();

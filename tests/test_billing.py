@@ -82,41 +82,38 @@ class BillingTests(unittest.TestCase):
             "completion_tokens": 50,
             "completion_tokens_details": {"reasoning_tokens": 10},
         }
-        self.assertEqual(billing.calculate_plan_units("gpt-6-luna", usage_report), 160)
-        self.assertEqual(billing.calculate_plan_units("gemini-4-carbon", usage_report), 320)
+        self.assertIsNone(billing.calculate_plan_units("gpt-6-luna", usage_report))
+        self.assertIsNone(billing.calculate_plan_units("gemini-4-carbon", usage_report))
         self.assertEqual(billing.calculate_plan_units("gemini-3.8-flash", usage_report), 320)
         self.assertEqual(
             {model["id"] for model in billing.rewrite_model_options()},
-            {"gpt-6-luna", "gemini-3.8-flash"},
+            {"gemini-3.8-flash"},
         )
         self.assertEqual(
             {model["label"] for model in billing.rewrite_model_options()},
-            {"Low burn", "High burn"},
+            {"Gemini 3.8 Flash"},
         )
-        self.assertEqual(billing.default_rewrite_model(), "gpt-6-luna")
+        self.assertEqual(billing.default_rewrite_model(), "gemini-3.8-flash")
         self.assertFalse(billing.model_supported("grok-4.7"))
-        self.assertEqual(billing.estimate_plan_units("gpt-6-luna", 350, 350), 200)
+        self.assertFalse(billing.model_supported("gpt-6-luna"))
+        self.assertFalse(billing.model_supported("gemini-4-carbon"))
         self.assertEqual(billing.estimate_plan_units("gemini-3.8-flash", 350, 350), 400)
 
-    def test_10k_naira_wallet_can_reserve_luna_and_reports_max_model_reserve(self):
+    def test_wallet_can_reserve_and_settle_gemini_flash(self):
         user_id = "a" * 48
         wallet_target = billing.units_for_ngn(10_000)
         with billing._connect() as connection:
             connection.execute("UPDATE wallets SET balance_units=? WHERE user_id=?", (wallet_target, user_id))
         output_budget = config.output_budget(60)
         self.assertEqual(output_budget, 2048)
-        reservation = billing.reserve_request(user_id, "naira-wallet-luna", "gpt-6-luna", 12_000, output_budget)
-        self.assertEqual(billing.wallet(user_id)["balance_units"], wallet_target - 6_253)
-        self.assertEqual(billing.wallet(user_id)["reserved_units"], 6_253)
+        reservation = billing.reserve_request(user_id, "naira-wallet-gemini", "gemini-3.8-flash", 12_000, output_budget)
+        self.assertEqual(billing.wallet(user_id)["balance_units"], wallet_target - 15_744)
+        self.assertEqual(billing.wallet(user_id)["reserved_units"], 15_744)
         billing.settle_request(
             reservation, {"prompt_tokens": 100, "completion_tokens": 50}, response_received=True
         )
-        self.assertEqual(billing.wallet(user_id)["balance_units"], wallet_target - 150)
+        self.assertEqual(billing.wallet(user_id)["balance_units"], wallet_target - 300)
         self.assertEqual(billing.wallet(user_id)["reserved_units"], 0)
-        with billing._connect() as connection:
-            connection.execute("UPDATE wallets SET balance_units=10000 WHERE user_id=?", (user_id,))
-        with self.assertRaisesRegex(RuntimeError, "safety reserve of 13,088 PI tokens"):
-            billing.reserve_request(user_id, "small-grant-max", "gemini-4-carbon", 1000, 4096)
 
     def test_gemini_flash_reserve_uses_the_two_times_wallet_rate(self):
         user_id = "a" * 48
@@ -131,7 +128,7 @@ class BillingTests(unittest.TestCase):
     def test_selected_freemodel_model_is_scoped_to_the_rewrite_job(self):
         self.assertEqual(billing.request_model("gemini-3.8-flash"), "gemini-3.8-flash")
         with billing.job_context("a" * 48, "model-choice-job", "gpt-6-luna"):
-            self.assertEqual(billing.request_model("gemini-3.8-flash"), "gpt-6-luna")
+            self.assertEqual(billing.request_model("gemini-3.8-flash"), "gemini-3.8-flash")
         self.assertEqual(billing.request_model("gemini-3.8-flash"), "gemini-3.8-flash")
 
     def test_customer_status_contains_only_wordpi_currency_details(self):
@@ -251,14 +248,14 @@ class BillingTests(unittest.TestCase):
         with billing._connect() as connection:
             connection.execute("UPDATE wallets SET balance_units=10000 WHERE user_id=?", (user_id,))
         billing.configure_daily_refill(user_id, 10_000, starts_at=time.time() + 0.03)
-        reservation = billing.reserve_request(user_id, "daily-refill-job", "gpt-6-luna", 0, 1000)
+        reservation = billing.reserve_request(user_id, "daily-refill-job", "gemini-3.8-flash", 0, 1000)
         time.sleep(0.04)
-        self.assertEqual(billing.wallet(user_id)["balance_units"], 8900)
+        self.assertEqual(billing.wallet(user_id)["balance_units"], 7000)
         self.assertEqual(billing.daily_refill_status(user_id)["next_refill_at"] < time.time(), True)
         charged = billing.settle_request(
             reservation, {"prompt_tokens": 600, "completion_tokens": 400}, response_received=True
         )
-        self.assertEqual(charged, 1000)
+        self.assertEqual(charged, 2000)
         self.assertEqual(billing.wallet(user_id)["balance_units"], 10_000)
 
     def test_korapay_requests_identify_wordpi_to_avoid_edge_filter(self):
@@ -330,12 +327,12 @@ class BillingTests(unittest.TestCase):
             "usage": {"prompt_tokens": 100, "completion_tokens": 50},
         }
         try:
-            with billing.job_context(user_id, "selected-model-job", "gpt-6-luna"), \
+            with billing.job_context(user_id, "selected-model-job", "gemini-3.8-flash"), \
                     patch.object(llm, "_request_freemodel", return_value=provider_result) as request:
                 result = llm._ask_freemodel("draft", "voice guide", 0.4, max_output_tokens=256)
             self.assertEqual(result, "A fresh rewrite.")
-            self.assertEqual(request.call_args.kwargs["model"], "gpt-6-luna")
-            self.assertEqual(billing.wallet(user_id)["balance_units"], initial - 150)
+            self.assertEqual(request.call_args.kwargs["model"], "gemini-3.8-flash")
+            self.assertEqual(billing.wallet(user_id)["balance_units"], initial - 300)
         finally:
             usage._PATH = usage_path
 
@@ -345,7 +342,7 @@ class BillingTests(unittest.TestCase):
         usage_path = usage._PATH
         usage._PATH = self.root / "usage-overloaded.jsonl"
         try:
-            with billing.job_context(user_id, "overload-job", "gpt-6-luna"), \
+            with billing.job_context(user_id, "overload-job", "gemini-3.8-flash"), \
                     patch.object(llm, "_request_freemodel", side_effect=(
                         llm.FreeModelTransientError("HTTP 503 empty_answer")
                     )) as request, patch.object(llm.time, "sleep"):
@@ -367,7 +364,7 @@ class BillingTests(unittest.TestCase):
         }
         try:
             with patch.object(config, "LLM_PROVIDER", "freemodel"), \
-                    billing.job_context(user_id, "truncated-job", "gpt-6-luna"), \
+                    billing.job_context(user_id, "truncated-job", "gemini-3.8-flash"), \
                     patch.object(llm, "_request_freemodel", return_value=payload):
                 with self.assertRaisesRegex(RuntimeError, "not charged"):
                     llm._ask_freemodel("draft", "guide", 0.4, max_output_tokens=2048)

@@ -4,18 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f6f8f5">
-  <title>WordPI · Review workspace</title>
-  <link rel="stylesheet" href="/workspace/workspace.css?v=20261230-rewriteburnmenu1">
+  <title>WordPiLot · Workspace</title>
+  <link rel="stylesheet" href="/workspace/workspace.css?v=20261231-author-compare2">
   <script defer src="/workspace/vendor/jszip.min.js"></script>
   <script defer src="/workspace/vendor/docx-preview.min.js"></script>
-  <script defer src="/workspace/workspace.js?v=20261230-rewriteburnmenu1"></script>
+  <script defer src="/workspace/workspace.js?v=20261231-author-compare2"></script>
 </head>
-<body>
+<body class="is-landing">
   <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
     <symbol id="i-mark" viewBox="0 0 32 32"><path d="M8 5.5h11l6 6V26H8z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><path d="M19 5.5v6h6M12 16h8M12 20h6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-review" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="3"/><path d="M9.5 4v16M13 9h4M13 13h4"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7a2 2 0 0 1 2-2h5l2 2h6a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
     <symbol id="i-guide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.8 2.8 0 1 1 4.5 2.3c-1.3.9-1.8 1.5-1.8 3M12 17.6h.01"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 13.5 1.1.9-1.4 2.4-1.4-.5a7.6 7.6 0 0 1-1.7 1l-.3 1.5h-2.8l-.3-1.5a7.6 7.6 0 0 1-1.7-1l-1.4.5-1.4-2.4 1.1-.9a7 7 0 0 1 0-2l-1.1-.9 1.4-2.4 1.4.5a7.6 7.6 0 0 1 1.7-1l.3-1.5h2.8l.3 1.5a7.6 7.6 0 0 1 1.7 1l1.4-.5 1.4 2.4-1.1.9a7 7 0 0 1 0 2Z" transform="translate(-1.5 -1.5)"/></symbol>
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h8l4.5 4.8v11.2a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 6 3.5zM14 3.5v5h4.5M8 12.5h7M8 16h6"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.8 5.8L20 11l-6.2 2.2L12 19l-1.8-5.8L4 11l6.2-2.2zM19 16l.7 2.1L22 19l-2.3.9L19 22l-.8-2.1L16 19l2.2-.9z"/></symbol>
@@ -28,92 +29,159 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
     <symbol id="i-select" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3m8 0h3a1 1 0 0 1 1 1v3m0 8v3a1 1 0 0 1-1 1h-3m-8 0H5a1 1 0 0 1-1-1v-3M8 10h8M8 14h6"/></symbol>
+    <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M4 6.5h15a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h13"/><path d="M16 12h5v4h-5a2 2 0 0 1 0-4Z"/><path d="M16.5 14h.01"/></symbol>
+    <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3.3 8.2-8 10-4.7-1.8-8-5-8-10V6z"/><path d="m8.5 12 2.2 2.2 4.8-4.8"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5"/></symbol>
+    <symbol id="i-account" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></symbol>
   </svg>
 
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
         <span class="brand-mark"><svg><use href="#i-mark"/></svg></span>
-        <span><strong>WordPI</strong><small>Document studio</small></span>
+        <span><strong>WordPiLot</strong><small>AI writing workspace</small></span>
       </div>
       <nav class="main-nav" aria-label="Workspace navigation">
-        <button class="nav-link active" id="review-button" aria-current="page"><svg><use href="#i-review"/></svg>Review workspace</button>
-        <button class="nav-link" id="documents-button"><svg><use href="#i-folder"/></svg>Documents</button>
-        <button class="nav-link" id="guide-button"><svg><use href="#i-guide"/></svg>Workflow guide</button>
-        <button type="button" class="nav-link" id="settings-button"><svg><use href="#i-guide"/></svg>API settings</button>
+        <button class="nav-link active" id="review-button" aria-current="page" title="Review the open document"><svg><use href="#i-review"/></svg>Review</button>
+        <button class="nav-link" id="documents-button" title="Open a saved document"><svg><use href="#i-folder"/></svg>Documents</button>
+        <button class="nav-link" id="chat-button" title="Chat in the saved author voice"><svg><use href="#i-note"/></svg>HumanAI</button>
+        <button class="nav-link" id="guide-button" title="Learn the review steps"><svg><use href="#i-guide"/></svg>How it works</button>
+        <button type="button" class="nav-link" id="settings-button" title="Manage local AI settings"><svg><use href="#i-settings"/></svg>Settings</button>
       </nav>
       <div class="outline-wrap">
-        <div class="sidebar-label">Document outline</div>
-        <div class="outline-document"><span class="file-tile"><svg><use href="#i-file"/></svg></span><span class="outline-name" id="outline-name">Loading document</span></div>
-        <div class="outline-progress"><span>Review progress</span><strong id="outline-count">0 / 0</strong></div>
-        <div class="progress-track" aria-hidden="true"><span id="progress-fill"></span></div>
-        <div id="outline-list" class="outline-list" aria-label="Document sections"></div>
+        <div class="sidebar-label">Parts</div>
+        <div class="outline-document"><span class="file-tile"><svg><use href="#i-file"/></svg></span><span class="outline-name" id="outline-name">No document yet</span></div>
+        <div class="outline-progress" id="outline-progress" hidden><span>Approved</span><strong id="outline-count">0 of 0</strong></div>
+        <div class="progress-track" id="progress-track" aria-hidden="true" hidden><span id="progress-fill"></span></div>
+        <div id="outline-list" class="outline-list" aria-label="Parts in this document"></div>
+        <p class="outline-empty" id="outline-empty">Upload a document to see its parts here.</p>
       </div>
-      <div class="sidebar-footer"><span class="device-icon"><svg><use href="#i-device"/></svg></span><span><strong>Local workspace</strong><small id="storage-label">Browser storage</small></span></div>
+      <section class="sidebar-account" aria-label="WordPiLot account">
+        <span class="sidebar-account-icon"><svg><use href="#i-account"/></svg></span>
+        <span class="sidebar-account-copy"><strong id="sidebar-account-name">WordPiLot account</strong><small id="sidebar-account-status">Sign in or create an account</small></span>
+        <button class="sidebar-account-action" id="account-button" type="button" title="Sign in or manage your WordPiLot account" aria-haspopup="dialog" aria-controls="dialog">Sign in</button>
+      </section>
+      <div class="sidebar-footer"><span class="device-icon"><svg><use href="#i-device"/></svg></span><span><strong id="storage-title">Workspace ready</strong><small id="storage-label">On this device</small></span></div>
     </aside>
 
     <main class="main-area">
       <header class="topbar">
-        <div class="breadcrumbs"><span>Workspace</span><svg><use href="#i-chevron"/></svg><strong id="view-label">Review</strong></div>
+        <div class="topbar-context" id="view-label">Review</div>
         <div class="top-actions">
-          <button class="button secondary" id="wallet-button" title="Prepaid WordPI rewrite wallet">Wallet · checking</button>
-          <button class="button secondary" id="copy-document-button"><svg><use href="#i-copy"/></svg>Copy document</button>
-          <button class="button primary" id="upload-button"><svg><use href="#i-upload"/></svg>Upload document</button>
+          <button class="button secondary wallet-trigger" id="wallet-button" title="Open your WordPiLot wallet" aria-haspopup="dialog" aria-controls="dialog" aria-label="Open your WordPiLot wallet">
+            <svg class="wallet-trigger-icon" aria-hidden="true"><use href="#i-wallet"/></svg>
+            <span class="wallet-trigger-copy"><strong>Wallet</strong><small id="wallet-summary">Checking balance…</small></span>
+            <svg class="wallet-trigger-chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </button>
+          <button class="button secondary" id="create-document-button" type="button"><svg><use href="#i-file"/></svg>Create document</button>
+          <button class="button secondary" id="copy-document-button" title="Copy all text in this document" hidden><svg><use href="#i-copy"/></svg>Copy all</button>
+          <button class="button primary" id="upload-button" hidden><svg><use href="#i-upload"/></svg>Upload document</button>
         </div>
         <input id="file-input" type="file" accept=".docx,.pdf,.txt" hidden>
       </header>
       <div class="content" id="review-page">
-        <section class="document-heading">
+        <section class="empty-workspace" id="empty-workspace">
+          <header class="workspace-welcome">
+            <div><div class="eyebrow"><span class="eyebrow-line"></span>Your workspace</div><h1>What would you like to do?</h1></div>
+            <button class="button secondary sample-shortcut" id="sample-document-button" type="button">Open sample</button>
+          </header>
+          <div class="workspace-action-grid" role="group" aria-label="Start a task">
+            <button class="workspace-action-card is-primary" id="create-document-action" type="button">
+              <span class="workspace-action-icon"><svg><use href="#i-file"/></svg></span><span class="workspace-action-copy"><strong>Create document</strong><small>Start a new draft in your workspace</small></span><svg class="workspace-action-arrow"><use href="#i-chevron"/></svg>
+            </button>
+            <button class="workspace-action-card" id="rewrite-document-action" type="button">
+              <span class="workspace-action-icon"><svg><use href="#i-upload"/></svg></span><span class="workspace-action-copy"><strong>Rewrite document</strong><small>Upload, humanize, and refine a file</small></span><svg class="workspace-action-arrow"><use href="#i-chevron"/></svg>
+            </button>
+            <button class="workspace-action-card" id="humanai-action" type="button" aria-label="Chat with HumanAI in the saved author voice">
+              <span class="workspace-action-icon"><svg><use href="#i-note"/></svg></span><span class="workspace-action-copy"><strong>Chat with HumanAI</strong><small>Ask, brainstorm, and polish in the saved author voice</small></span><svg class="workspace-action-arrow"><use href="#i-chevron"/></svg>
+            </button>
+            <button class="workspace-action-card is-coming" id="powerpoint-action" type="button" disabled aria-label="Smart PowerPoint, coming soon">
+              <span class="workspace-action-icon"><svg><use href="#i-layers"/></svg></span><span class="workspace-action-copy"><strong>Smart PowerPoint</strong><small>Build a presentation from a prompt or file</small></span><span class="coming-soon-badge">Coming soon</span>
+            </button>
+          </div>
+          <div class="workspace-dashboard-grid">
+            <section class="dashboard-panel" aria-labelledby="recent-documents-title">
+              <div class="dashboard-panel-head"><h2 id="recent-documents-title">Recent documents</h2><button class="text-action" id="view-all-documents" type="button">View all <svg><use href="#i-chevron"/></svg></button></div>
+              <div class="dashboard-list" id="landing-recent-list" aria-live="polite"><p class="dashboard-loading">Loading your documents…</p></div>
+            </section>
+            <section class="dashboard-panel" aria-labelledby="ongoing-projects-title">
+              <div class="dashboard-panel-head"><h2 id="ongoing-projects-title">Ongoing projects</h2><button class="text-action" id="view-projects" type="button">View all <svg><use href="#i-chevron"/></svg></button></div>
+              <div class="dashboard-list" id="landing-project-list" aria-live="polite"><p class="dashboard-loading">Checking project progress…</p></div>
+            </section>
+          </div>
+        </section>
+        <section class="document-heading" id="document-heading" hidden>
           <div class="eyebrow"><span class="eyebrow-line"></span>Document review</div>
-          <h1 id="document-title">Loading document</h1>
-          <p class="intro">Review each section, add feedback, and approve your final text.</p>
+          <h1 id="document-title">Document</h1>
+          <p class="intro">Start a background rewrite for the full document, then review or export its saved progress.</p>
           <div class="metadata" id="metadata"></div>
+          <div class="full-rewrite-launch">
+            <div><strong>Rewrite the whole document</strong><small>Runs section by section in the background. You can pause and resume later.</small></div>
+            <button class="button primary" id="full-rewrite-start"><svg><use href="#i-spark"/></svg>Rewrite whole document</button>
+          </div>
+          <p class="full-rewrite-note" id="full-rewrite-capability-note" hidden></p>
+          <section class="full-rewrite-panel" id="full-rewrite-panel" aria-labelledby="full-rewrite-title" hidden>
+            <div class="full-rewrite-panel-head">
+              <div><div class="section-kicker">Background rewrite</div><h2 id="full-rewrite-title">Document progress</h2></div>
+              <span class="status-pill" id="full-rewrite-status"><span class="status-dot"></span>Ready</span>
+            </div>
+            <p class="full-rewrite-summary" id="full-rewrite-summary"></p>
+            <div class="full-rewrite-progress" role="progressbar" id="full-rewrite-progress" aria-label="Document rewrite progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="full-rewrite-progress-fill"></span></div>
+            <div class="full-rewrite-controls">
+              <button class="button secondary" id="full-rewrite-pause" hidden>Pause after this part</button>
+              <button class="button secondary" id="full-rewrite-resume" hidden>Resume from saved progress</button>
+              <button class="button secondary" id="full-rewrite-export-partial" hidden><svg><use href="#i-download"/></svg>Export completed work</button>
+              <button class="button primary" id="full-rewrite-export" hidden><svg><use href="#i-download"/></svg>Export rewritten document</button>
+              <button class="button secondary danger-action" id="full-rewrite-delete" hidden>Remove saved job</button>
+            </div>
+            <p class="full-rewrite-note">Each finished part is saved. A partial export keeps the original wording wherever rewriting has not finished.</p>
+            <div class="full-rewrite-parts" id="full-rewrite-parts" aria-live="polite"></div>
+          </section>
         </section>
 
-        <section class="review-area" aria-labelledby="section-title">
+        <section class="review-area" id="review-area" aria-labelledby="section-title" hidden>
           <div class="section-heading">
-            <div><div class="section-kicker" id="section-kicker">Section</div><h2 id="section-title">Section preview</h2></div>
+            <div><div class="section-kicker" id="section-kicker">Part 1 of 1</div><h2 id="section-title">Part preview</h2></div>
             <div class="section-actions">
               <button class="button secondary" id="preview-button"><svg><use href="#i-review"/></svg>Document preview</button>
               <span class="status-pill" id="section-status"><span class="status-dot"></span>Ready</span>
             </div>
           </div>
+          <p class="workflow-lock-note" id="section-lock-note" role="status" hidden>Finish earlier parts to unlock this one.</p>
 
           <div class="comparison">
             <article class="pane source-pane">
-              <div class="pane-header"><span class="pane-icon"><svg><use href="#i-file"/></svg></span><span><h3>Original text</h3><small>Source passage</small></span><span class="word-count" id="source-count"></span><button class="icon-button copy-button" id="copy-source-button" title="Copy original section" aria-label="Copy original section"><svg><use href="#i-copy"/></svg></button></div>
+              <div class="pane-header"><span class="pane-icon"><svg><use href="#i-file"/></svg></span><span><h3>Original</h3><small>From your document</small></span><span class="word-count" id="source-count"></span><button class="icon-button copy-button" id="copy-source-button" title="Copy original part" aria-label="Copy original part"><svg><use href="#i-copy"/></svg></button></div>
               <div class="source-tools">
-                <button class="button secondary compact" id="select-passage-button"><svg><use href="#i-select"/></svg>Select passage</button>
-                <small>Choose a sentence or paragraph</small>
+                <button class="button secondary compact" id="select-passage-button"><svg><use href="#i-select"/></svg>Select text</button>
+                <small>Choose a sentence or paragraph.</small>
               </div>
               <div class="source-text" id="source-text"></div>
             </article>
             <article class="pane output-pane">
-              <div class="pane-header"><span class="pane-icon accent"><svg><use href="#i-spark"/></svg></span><span><h3>AI rewrite</h3><small>Editable result</small></span><span class="word-count" id="output-count"></span><button class="icon-button copy-button" id="copy-output-button" title="Copy current rewrite" aria-label="Copy current rewrite" disabled><svg><use href="#i-copy"/></svg></button></div>
+              <div class="pane-header"><span class="pane-icon accent"><svg><use href="#i-spark"/></svg></span><span><h3>Rewrite</h3><small>Review and edit</small></span><span class="word-count" id="output-count"></span><button class="icon-button copy-button" id="copy-output-button" title="Copy this rewrite" aria-label="Copy this rewrite" disabled><svg><use href="#i-copy"/></svg></button></div>
               <div class="rewrite-error" id="rewrite-error" role="alert" hidden></div>
               <div class="generation-meter" id="generation-meter" role="status" aria-live="polite" hidden></div>
-              <label class="examples-option"><input type="checkbox" id="use-examples"> Include approved examples and saved feedback <small>Optional · sends extra context</small></label>
-              <small class="send-note">Rewrite passage sends the selection, the voice guide and up to 200 nearby characters on each side. Rewrite section sends the whole section.</small>
+              <label class="examples-option"><input type="checkbox" id="use-examples"> Use an approved example <small>Optional · helps match what you approved.</small></label>
+              <details class="rewrite-help"><summary>What gets rewritten?</summary><p>Select text to rewrite one sentence or paragraph. Without a selection, WordPiLot rewrites the whole part. A selected rewrite also uses the voice guide and nearby text for context.</p></details>
               <div class="passage-focus" id="passage-focus" hidden>
-                <div class="focus-heading"><div><div class="section-kicker">Selected passage</div><strong id="focus-label"></strong></div><button class="icon-button copy-button" id="copy-passage-button" title="Copy selected passage" aria-label="Copy selected passage"><svg><use href="#i-copy"/></svg></button></div>
+                <div class="focus-heading"><div><div class="section-kicker">Selected text</div><strong id="focus-label"></strong></div><button class="icon-button copy-button" id="copy-passage-button" title="Copy selected text" aria-label="Copy selected text"><svg><use href="#i-copy"/></svg></button></div>
                 <p id="focus-text"></p>
                 <div class="focus-actions">
                   <button class="button secondary compact" id="clear-passage-button">Clear</button>
                   <div class="rewrite-action-menu" data-rewrite-action="passage">
-                    <button class="button primary compact rewrite-model-trigger" id="rewrite-passage-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-passage-menu"><svg><use href="#i-spark"/></svg>Rewrite passage</button>
-                    <div class="rewrite-model-menu" id="rewrite-passage-menu" role="menu" aria-label="Choose burn rate for passage rewrite" hidden></div>
+                    <button class="button primary compact rewrite-action-trigger" id="rewrite-passage-button"><svg><use href="#i-spark"/></svg>Rewrite selected text</button>
                   </div>
                 </div>
               </div>
               <div class="empty-output" id="empty-output">
                 <div class="empty-art" aria-hidden="true"><svg viewBox="0 0 88 88"><rect x="19" y="13" width="43" height="57" rx="7" fill="#fff" stroke="#9cbdb3" stroke-width="1.6"/><path d="M28 29h24M28 37h20M28 45h14M28 53h17" stroke="#afc9c0" stroke-width="2.2" stroke-linecap="round"/><path d="m65 36 3.2 9.2L78 49l-9.8 3.7L65 62l-3.3-9.3L52 49l9.7-3.8z" fill="#237567" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg></div>
-                <strong>Ready to rewrite</strong>
-                <p>Generate a draft for this section, then review and edit it here.</p>
+                <strong>Ready when you are</strong>
+                <p>Rewrite this part, or keep the original and move on.</p>
                 <div class="empty-actions">
-                  <button class="button secondary" id="skip-button" title="Keep the original text and approve this section"><svg><use href="#i-chevron"/></svg>Skip &amp; continue</button>
+                  <button class="button secondary" id="skip-button" title="Approve this part without changing it"><svg><use href="#i-chevron"/></svg>Keep original &amp; next</button>
                   <div class="rewrite-action-menu" data-rewrite-action="section">
-                    <button class="button primary rewrite-model-trigger" id="rewrite-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-section-menu"><svg><use href="#i-spark"/></svg>Rewrite section</button>
-                    <div class="rewrite-model-menu" id="rewrite-section-menu" role="menu" aria-label="Choose burn rate for section rewrite" hidden></div>
+                    <button class="button primary rewrite-action-trigger" id="rewrite-button"><svg><use href="#i-spark"/></svg>Rewrite part</button>
                   </div>
                 </div>
               </div>
@@ -121,20 +189,20 @@
                 <label class="version-label" id="version-label" hidden>Draft version <select id="version-select"></select></label>
                 <div class="comparison-tools">
                   <div class="view-switch" aria-label="Rewrite view">
-                    <button id="changes-view" class="selected" aria-pressed="true">Changes</button>
-                    <button id="edit-view" aria-pressed="false">Edit text</button>
+                  <button id="changes-view" class="selected" aria-pressed="true">Compare</button>
+                  <button id="edit-view" aria-pressed="false">Edit</button>
                   </div>
                   <div class="diff-legend"><span class="removed-key">Removed</span><span class="added-key">Added</span></div>
                 </div>
                 <div id="diff-text" class="diff-text" aria-label="Rewrite with added words highlighted"></div>
-                <div class="review-scope" id="review-scope" hidden>Only the selected passage changed. The rest of the section was kept.</div>
-                <textarea id="output-text" aria-label="Edit the AI rewrite" spellcheck="true"></textarea>
+                <div class="review-scope" id="review-scope" hidden>Only the selected text changed. The rest of this part was kept.</div>
+                <textarea id="output-text" aria-label="Edit the rewrite" spellcheck="true"></textarea>
                 <div class="feedback-tools" id="feedback-tools">
                   <button class="button secondary compact" id="flag-selection-button" disabled><svg><use href="#i-note"/></svg>Flag selection</button>
                   <small>Highlight text in the rewrite to give feedback.</small>
                 </div>
                 <div class="selection-feedback" id="selection-feedback" hidden>
-                  <div class="section-kicker">Feedback on selection</div>
+                  <div class="section-kicker">Feedback on selected text</div>
                   <blockquote id="flagged-text"></blockquote>
                   <label for="selection-note">What needs to change?</label>
                   <textarea id="selection-note" rows="3" placeholder="For example, this sounds too formal or changes the meaning."></textarea>
@@ -144,8 +212,7 @@
                     <button class="button secondary compact" id="cancel-feedback-button">Cancel</button>
                     <button class="button secondary compact" id="save-feedback-button">Save feedback</button>
                     <div class="rewrite-action-menu" data-rewrite-action="feedback">
-                      <button class="button primary compact rewrite-model-trigger" id="repair-feedback-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-feedback-menu"><svg><use href="#i-spark"/></svg>Rewrite selection</button>
-                      <div class="rewrite-model-menu" id="rewrite-feedback-menu" role="menu" aria-label="Choose burn rate for selection rewrite" hidden></div>
+                      <button class="button primary compact rewrite-action-trigger" id="repair-feedback-button"><svg><use href="#i-spark"/></svg>Rewrite selection</button>
                     </div>
                   </div>
                 </div>
@@ -159,20 +226,19 @@
           </div>
 
           <div class="review-controls" id="review-controls" hidden>
-            <div class="notes-heading"><svg><use href="#i-note"/></svg><div><h3>Review notes</h3><p>Save what worked or describe a change for the next rewrite.</p></div></div>
-            <textarea id="feedback" rows="3" placeholder="For example, keep the original terminology and shorten the second sentence."></textarea>
+            <div class="notes-heading"><svg><use href="#i-note"/></svg><div><h3>Feedback for this part</h3><p>Add a note if the rewrite needs another try.</p></div></div>
+            <textarea id="feedback" rows="3" placeholder="What should change? For example, keep the key terms and shorten the second sentence."></textarea>
             <div class="control-actions">
               <button class="button secondary" id="reopen-button" hidden>Reopen for review</button>
-              <button class="button secondary" id="skip-review-button">Skip &amp; keep original</button>
+              <button class="button secondary" id="skip-review-button">Keep original &amp; next</button>
               <div class="rewrite-action-menu" data-rewrite-action="retry">
-                <button class="button secondary rewrite-model-trigger" id="retry-button" aria-haspopup="menu" aria-expanded="false" aria-controls="rewrite-again-menu"><svg><use href="#i-refresh"/></svg>Rewrite again</button>
-                <div class="rewrite-model-menu" id="rewrite-again-menu" role="menu" aria-label="Choose burn rate for rewrite again" hidden></div>
+                <button class="button secondary rewrite-action-trigger" id="retry-button"><svg><use href="#i-refresh"/></svg>Rewrite again</button>
               </div>
-              <button class="button primary" id="approve-button"><svg><use href="#i-check"/></svg>Approve &amp; continue</button>
+              <button class="button primary" id="approve-button"><svg><use href="#i-check"/></svg>Approve &amp; next</button>
             </div>
           </div>
           <div class="workspace-footer">
-            <div class="footer-note"><svg><use href="#i-check"/></svg><span id="save-state">Changes are saved in this browser</span><button class="usage-button" id="usage-button" hidden title="Refresh WordPI usage"></button></div>
+            <div class="footer-note"><svg><use href="#i-check"/></svg><span id="save-state">Changes are saved in this browser</span><button class="usage-button" id="usage-button" hidden title="Refresh WordPiLot usage"></button></div>
             <button class="button secondary" id="export-button" disabled><svg><use href="#i-download"/></svg>Export approved text</button>
           </div>
         </section>

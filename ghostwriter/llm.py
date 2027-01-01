@@ -287,10 +287,12 @@ def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_
     user_id, _ = billing.request_context()
     if billing.enabled() and user_id:
         api_key = billing.shared_freemodel_key()
+        key_source = "WordPI server configuration"
     else:
         api_key = os.getenv(config.FREEMODEL_API_KEY, "").strip()
+        key_source = "local FreeModel settings"
     if not api_key:
-        raise RuntimeError("No FREEMODEL_API_KEY set")
+        raise RuntimeError(f"No API key is configured in the {key_source} used for this request.")
 
     messages = []
     if system_prompt:
@@ -317,6 +319,17 @@ def _request_freemodel(prompt: str, system_prompt: str, temperature: float, max_
             payload = json.load(response)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")[:1000]
+        lowered_detail = detail.lower()
+        if e.code == 403 and ("upgrade_required" in lowered_detail or "paid model" in lowered_detail):
+            raise RuntimeError(
+                f"The API key from {key_source} does not have access to {model}. "
+                "Gemini 3.8 access must be enabled for this key. Your WordPI PI balance does not change "
+                "the access attached to the API key."
+            ) from e
+        if e.code == 401:
+            raise RuntimeError(
+                f"The API key from {key_source} was rejected. Check that WordPI is using the intended key."
+            ) from e
         if e.code in (502, 503, 504):
             raise FreeModelTransientError(
                 f"FreeModel API returned HTTP {e.code}: {detail}"
