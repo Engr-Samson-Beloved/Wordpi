@@ -1,0 +1,10 @@
+data/*
+!data/README.md
+results/*
+!results/README.md
+*.gguf
+*.safetensors
+*.model
+*.bin
+models/
+local_home/

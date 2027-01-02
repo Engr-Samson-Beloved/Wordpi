@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HumanAI Phase 1 evaluation sample",
+  "type": "object",
+  "required": ["id", "category", "input", "split", "source_provenance", "consent_status"],
+  "properties": {
+    "id": {"type": "string", "minLength": 1},
+    "category": {
+      "type": "string",
+      "enum": ["academic", "technical", "business", "conversational", "creative", "nigerian_regional", "other"]
+    },
+    "input": {"type": "string", "minLength": 1},
+    "author_reference": {"type": "string"},
+    "model_output": {"type": "string"},
+    "target_rewrite": {"type": "string"},
+    "approval_status": {
+      "type": "string",
+      "enum": ["pending", "approved_as_is", "edited_and_approved", "rejected"]
+    },
+    "feedback_categories": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "meaning_drift",
+          "voice_mismatch",
+          "fact_error",
+          "citation_error",
+          "formatting_error",
+          "grammar_or_coherence",
+          "too_similar_to_source",
+          "too_different_from_author",
+          "other"
+        ]
+      }
+    },
+    "reviewer_correction": {"type": "string"},
+    "feedback_notes": {"type": "string"},
+    "prompt_version": {"type": "string"},
+    "model_version": {"type": "string"},
+    "facts": {"type": "array", "items": {"type": "string"}},
+    "citations": {"type": "array", "items": {"type": "string"}},
+    "split": {"type": "string", "enum": ["train", "prompt_dev", "evaluation"]},
+    "source_provenance": {"type": "string", "minLength": 1},
+    "consent_status": {"type": "string", "enum": ["public_domain", "licensed", "consented", "pending_review"]},
+    "notes": {"type": "string"}
+  },
+  "additionalProperties": false
+}
